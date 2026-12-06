@@ -1,6 +1,6 @@
 # IT4062 — File Server nhóm 6
 
-Hưng: nền mạng/resource/auth. Hoàng: ACL/transfer/Web. Server C dùng TCP non-blocking, `select()`, TLP và SQLite. Đã có PING, REGISTER, LOGIN, LOGOUT, GET_PROFILE, UPDATE_PROFILE.
+Hưng: nền mạng/resource/auth. Hoàng: ACL/transfer/Web. Server C dùng TCP non-blocking, `select()`, TLP và SQLite. Đã có PING, REGISTER, LOGIN, LOGOUT, GET_PROFILE, UPDATE_PROFILE, LIST, CWD, MKDIR, RENAME. Storage/locks/reservation và ACL tối thiểu đã có source; upload/download chưa nối vào dispatcher.
 
 ## Build và chạy trên Ubuntu/WSL
 
@@ -24,11 +24,11 @@ CLI: `./server/file_server [port] [db_path] [schema_path]`. Mặc định port 1
 
 - [Quy tắc triển khai](AGENTS.md).
 
-`docs/` và `tests/` được giữ riêng ở máy nhóm và bị `.gitignore` loại khỏi repo. Chép hai thư mục đó vào gốc repo trước khi chạy `make -C server test`. Header resource/ACL/transfer mới là contract, chưa được link/call từ server. Phần ACL, TCP client dùng chung và bridge thuộc Hoàng chưa tích hợp.
+`tests/` có trong repo để `make -C server test` chạy từ bản clone sạch. `docs/protocol.md` ghi contract TLP; các ghi chú cá nhân khác trong `docs/` vẫn ở máy nhóm. Resource/storage/locks và ACL tối thiểu đã được link vào server; transfer và TCP client/bridge của Hoàng chưa tích hợp.
 
 ## Kiểm chứng hiện tại
 
-Đã chạy trên macOS: C test parser/queue, Python test schema và harness SQLite/auth (register, login, profile, restart); đều pass. Mac hiện thiếu pkg-config/cJSON nên chưa build toàn server hoặc chạy integration TCP ngày 2. Cần chạy `make -C server test` trên Linux/WSL trước khi nghiệm thu. PBKDF2 chạy đồng bộ trong event loop nên cần đo độ trễ PING của client khác khi đăng ký/đăng nhập.
+Đã chạy trên macOS: C test parser/queue và Python test schema pass; toàn bộ source C đã qua kiểm tra cú pháp với header cJSON tạm. Mac hiện thiếu pkg-config/cJSON nên chưa build toàn server hoặc chạy integration TCP ngày 3. Cần chạy `make -C server test` trên Linux/WSL trước khi nghiệm thu. PBKDF2 chạy đồng bộ trong event loop nên cần đo độ trễ PING của client khác khi đăng ký/đăng nhập.
 
 ## Tham khảo
 

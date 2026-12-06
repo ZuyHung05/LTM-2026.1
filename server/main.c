@@ -1,6 +1,7 @@
 #include "io/io_multiplexing.h"
 #include "net/client.h"
 #include "database/db.h"
+#include "resources/storage.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -92,6 +93,12 @@ int main(int argc, char **argv) {
     clients_init();
     if (db_open(db_path, schema_path) < 0) {
         close(fd);
+        return 1;
+    }
+    if (storage_init() != RESULT_OK) {
+        fprintf(stderr, "Storage init failed\n");
+        close(fd);
+        db_close();
         return 1;
     }
     printf("Listening on %ld\n", port);

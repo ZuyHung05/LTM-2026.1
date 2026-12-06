@@ -2,10 +2,11 @@
 server/file_server
 server/test_frame
 server/test_stream
+server/test_day3
+*.dSYM/
 __pycache__/
 *.db
 *.db-*
 storage/
 .venv/
 /docs/
-/tests/

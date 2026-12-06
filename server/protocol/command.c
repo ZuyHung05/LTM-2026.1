@@ -1,10 +1,15 @@
 #include "command.h"
 #include "../net/stream.h"
 #include "../auth/auth.h"
+#include "../resources/resource.h"
+#include "../resources/locks.h"
+#include "../permissions/acl.h"
 #include <cjson/cJSON.h>
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <stdint.h>
 
 /*
  * Chức năng: đổi mã Result nội bộ thành mã lỗi gửi qua protocol.
@@ -80,6 +85,121 @@ static int valid_string(const cJSON *item, int kind) {
         return 0;
     }
     return 1;
+}
+
+/* Đọc id JSON nguyên dương, tránh mất chính xác trên client JavaScript.
+ * item mượn; trả 1 nếu hợp lệ và ghi out, 0 nếu thiếu/sai kiểu. */
+static int json_id(const cJSON *item,int64_t *out) {
+    if(!cJSON_IsNumber(item) || !isfinite(item->valuedouble) ||
+       item->valuedouble<1 || item->valuedouble>9007199254740991.0 ||
+       floor(item->valuedouble)!=item->valuedouble) return 0;
+    *out=(int64_t)item->valuedouble; return 1;
+}
+
+/* Đọc tham số id tùy chọn; nếu thiếu lấy mặc định, nếu sai trả 0.
+ * args mượn, out thuộc caller. */
+static int optional_id(const cJSON *args,const char *key,int64_t fallback,int64_t *out) {
+    const cJSON *item=cJSON_GetObjectItemCaseSensitive(args,key);
+    if(!item) { *out=fallback; return 1; }
+    return json_id(item,out);
+}
+
+typedef struct { cJSON *items; int64_t user; size_t bytes; int full; } ListContext;
+
+/* Thêm item được quyền đọc vào response; callback chỉ mượn Resource.
+ * Trả 0 để tiếp tục, -1 nếu hết bộ nhớ; item bị cấm được bỏ qua. */
+static int list_visit(const Resource *r,void *opaque) {
+    ListContext *ctx=opaque;
+    Action action=r->kind==RESOURCE_DIR?ACTION_TRAVERSE:ACTION_READ;
+    if(acl_can(ctx->user,r->id,action)!=RESULT_OK) return 0;
+    cJSON *item=cJSON_CreateObject(); if(!item) return -1;
+    int ok=cJSON_AddNumberToObject(item,"id",(double)r->id) &&
+           cJSON_AddNumberToObject(item,"parent_id",(double)r->parent_id) &&
+           cJSON_AddNumberToObject(item,"owner_id",(double)r->owner_id) &&
+           cJSON_AddStringToObject(item,"name",r->name) &&
+           cJSON_AddStringToObject(item,"kind",r->kind==RESOURCE_DIR?"DIR":"FILE") &&
+           cJSON_AddStringToObject(item,"visibility",r->visibility==PUBLIC?"PUBLIC":r->visibility==SHARED?"SHARED":"PRIVATE") &&
+           cJSON_AddNumberToObject(item,"size",(double)r->size);
+    if(!ok) { cJSON_Delete(item); return -1; }
+    char *serialized=cJSON_PrintUnformatted(item);
+    if(!serialized) { cJSON_Delete(item); return -1; }
+    size_t size=strlen(serialized); free(serialized);
+    if(ctx->bytes+size+256>CONTROL_MAX) { ctx->full=1; cJSON_Delete(item); return 1; }
+    ctx->bytes+=size+1;
+    cJSON_AddItemToArray(ctx->items,item); return 0;
+}
+
+/* Xử lý bốn lệnh ngày 3. Client/args mượn, data thuộc caller khi OK.
+ * Kiểm session rồi tham số, ACL, lock; chỉ sửa cwd sau khi thành công. */
+static Result dispatch_resource(Client *c,const char *cmd,const cJSON *args,cJSON **data) {
+    if(!c->authenticated) return UNAUTHENTICATED;
+    int64_t id=0; Result r=BAD_REQUEST;
+    if(!strcmp(cmd,"CWD")) {
+        if(!json_id(cJSON_GetObjectItemCaseSensitive(args,"id"),&id)) return BAD_REQUEST;
+        Resource target; r=resource_get(id,&target);
+        if(r!=RESULT_OK) return r;
+        if(target.kind!=RESOURCE_DIR) return BAD_REQUEST;
+        r=acl_can(c->user_id,id,ACTION_TRAVERSE);
+        if(r!=RESULT_OK) return r;
+        *data=cJSON_CreateObject(); if(!*data) return INTERNAL_ERROR;
+        if(!cJSON_AddNumberToObject(*data,"cwd_id",(double)id)) return INTERNAL_ERROR;
+        c->cwd_id=id; return RESULT_OK;
+    }
+    if(!strcmp(cmd,"LIST")) {
+        if(!optional_id(args,"parent_id",c->cwd_id,&id)) return BAD_REQUEST;
+        int64_t after=0; const cJSON *cursor=cJSON_GetObjectItemCaseSensitive(args,"after_id");
+        if(cursor && (!cJSON_IsNumber(cursor) || cursor->valuedouble<0 ||
+           cursor->valuedouble>9007199254740991.0 || floor(cursor->valuedouble)!=cursor->valuedouble)) return BAD_REQUEST;
+        if(cursor) after=(int64_t)cursor->valuedouble;
+        int limit=50; const cJSON *limit_item=cJSON_GetObjectItemCaseSensitive(args,"limit");
+        if(limit_item) { if(!cJSON_IsNumber(limit_item) || limit_item->valuedouble<1 || limit_item->valuedouble>100 || floor(limit_item->valuedouble)!=limit_item->valuedouble) return BAD_REQUEST; limit=limit_item->valueint; }
+        Resource parent; r=resource_get(id,&parent); if(r!=RESULT_OK) return r;
+        if(parent.kind!=RESOURCE_DIR) return BAD_REQUEST;
+        r=acl_can(c->user_id,id,ACTION_LIST); if(r!=RESULT_OK) return r;
+        *data=cJSON_CreateObject(); if(!*data) return INTERNAL_ERROR;
+        cJSON *items=cJSON_AddArrayToObject(*data,"items"); if(!items) return INTERNAL_ERROR;
+        ListContext context={items,c->user_id,128,0}; int64_t next=0;
+        r=resource_list(id,after,limit,list_visit,&context,&next); if(r!=RESULT_OK) return r;
+        if(context.full && next==0) next=after;
+        if(next) { if(!cJSON_AddNumberToObject(*data,"next_after_id",(double)next)) return INTERNAL_ERROR; }
+        else if(!cJSON_AddNullToObject(*data,"next_after_id")) return INTERNAL_ERROR;
+        return RESULT_OK;
+    }
+    if(!strcmp(cmd,"MKDIR")) {
+        if(!optional_id(args,"parent_id",c->cwd_id,&id)) return BAD_REQUEST;
+        const cJSON *name=cJSON_GetObjectItemCaseSensitive(args,"name");
+        if(!cJSON_IsString(name) || !resource_valid_name(name->valuestring)) return BAD_REQUEST;
+        r=acl_can(c->user_id,id,ACTION_CREATE); if(r!=RESULT_OK) return r;
+        int client=(int)(c-clients);
+        r=resource_reserve_name(id,name->valuestring,client); if(r!=RESULT_OK) return r;
+        int64_t created=0; r=resource_mkdir(c->user_id,id,name->valuestring,&created);
+        reservation_release(id,name->valuestring,client); if(r!=RESULT_OK) return r;
+        *data=cJSON_CreateObject(); if(!*data) return INTERNAL_ERROR;
+        if(!cJSON_AddNumberToObject(*data,"id",(double)created)) return INTERNAL_ERROR;
+        return RESULT_OK;
+    }
+    if(!strcmp(cmd,"RENAME")) {
+        if(!json_id(cJSON_GetObjectItemCaseSensitive(args,"id"),&id)) return BAD_REQUEST;
+        const cJSON *name=cJSON_GetObjectItemCaseSensitive(args,"name");
+        if(!cJSON_IsString(name) || !resource_valid_name(name->valuestring)) return BAD_REQUEST;
+        Resource target; r=resource_get(id,&target); if(r!=RESULT_OK) return r;
+        if(target.parent_id==0) return FORBIDDEN;
+        r=acl_can(c->user_id,id,ACTION_RENAME); if(r!=RESULT_OK) return r;
+        r=acl_can(c->user_id,target.parent_id,ACTION_CREATE); if(r!=RESULT_OK) return r;
+        if(lock_busy_tree(id) || reservation_busy_tree(id)) return BUSY;
+        if(strcmp(target.name,name->valuestring)) {
+            int client=(int)(c-clients);
+            r=resource_reserve_name(target.parent_id,name->valuestring,client);
+            if(r!=RESULT_OK) return r;
+            r=resource_rename(id,name->valuestring);
+            reservation_release(target.parent_id,name->valuestring,client);
+            if(r!=RESULT_OK) return r;
+        }
+        *data=cJSON_CreateObject(); if(!*data) return INTERNAL_ERROR;
+        if(!cJSON_AddNumberToObject(*data,"id",(double)id) || !cJSON_AddStringToObject(*data,"name",name->valuestring)) return INTERNAL_ERROR;
+        return RESULT_OK;
+    }
+    return BAD_REQUEST;
 }
 
 /*
@@ -216,6 +336,7 @@ static Result dispatch_auth(Client *c, const char *cmd, const cJSON *args,
         return UNAUTHENTICATED;
     }
     if (strcmp(cmd, "LOGOUT") == 0) {
+        lock_release_client((int)(c-clients));
         c->authenticated = 0;
         c->user_id = 0;
         c->cwd_id = 0;
@@ -272,7 +393,10 @@ int command_dispatch(Client *c, const Frame *f) {
         const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(json, "cmd");
         const cJSON *args = cJSON_GetObjectItemCaseSensitive(json, "args");
         if (cJSON_IsString(cmd) && cJSON_IsObject(args)) {
-            result = dispatch_auth(c, cmd->valuestring, args, &data);
+            if (!strcmp(cmd->valuestring,"LIST") || !strcmp(cmd->valuestring,"CWD") ||
+                !strcmp(cmd->valuestring,"MKDIR") || !strcmp(cmd->valuestring,"RENAME"))
+                result=dispatch_resource(c,cmd->valuestring,args,&data);
+            else result = dispatch_auth(c, cmd->valuestring, args, &data);
         }
     }
     cJSON_Delete(json);
