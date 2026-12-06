@@ -1,22 +1,25 @@
+#include "database/db.h"
 #include "io/io_multiplexing.h"
 #include "net/client.h"
-#include "database/db.h"
 #include "resources/storage.h"
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <stdlib.h>
-#include <stdio.h>
 #include <errno.h>
-#include <unistd.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-/*
- * Chức năng: tạo TCP listener, mở SQLite rồi chạy event loop.
+/**
+ * @brief tạo TCP listener, mở SQLite rồi chạy event loop.
  * Đầu vào: argv tùy chọn gồm port, đường dẫn DB và đường dẫn schema.
  * Port mặc định 1234; schema mặc định nằm cạnh executable.
  * Đầu ra: 0 khi dừng bình thường, 1 khi tham số/socket/DB/loop lỗi.
  * main sở hữu listener và DB; loop sở hữu các client được accept.
+ * @param[in] argc số đối số dòng lệnh.
+ * @param[in] argv mảng đối số dòng lệnh.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
 int main(int argc, char **argv) {
     if (argc > 4) {
@@ -30,8 +33,7 @@ int main(int argc, char **argv) {
         char *end = NULL;
         errno = 0;
         port = strtol(argv[1], &end, 10);
-        if (errno != 0 || end == argv[1] || *end != '\0' ||
-            port < 1 || port > 65535) {
+        if (errno != 0 || end == argv[1] || *end != '\0' || port < 1 || port > 65535) {
             fprintf(stderr, "Port không hợp lệ\n");
             return 1;
         }
@@ -48,19 +50,16 @@ int main(int argc, char **argv) {
     if (slash != NULL) {
         directory_length = (size_t)(slash - argv[0]);
     }
-    if (directory_length + sizeof("/database/schema.sql") >
-        sizeof(default_schema)) {
+    if (directory_length + sizeof("/database/schema.sql") > sizeof(default_schema)) {
         fprintf(stderr, "Đường dẫn executable quá dài\n");
         return 1;
     }
     if (slash != NULL) {
         memcpy(default_schema, argv[0], directory_length);
-        snprintf(default_schema + directory_length,
-                 sizeof(default_schema) - directory_length,
+        snprintf(default_schema + directory_length, sizeof(default_schema) - directory_length,
                  "/database/schema.sql");
     } else {
-        snprintf(default_schema, sizeof(default_schema),
-                 "database/schema.sql");
+        snprintf(default_schema, sizeof(default_schema), "database/schema.sql");
     }
     const char *schema_path = default_schema;
     if (argc >= 4) {
@@ -79,10 +78,8 @@ int main(int argc, char **argv) {
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons((unsigned short)port);
     if (fd >= FD_SETSIZE ||
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
-                   &reuse_address, sizeof(reuse_address)) < 0 ||
-        set_nonblocking(fd) < 0 ||
-        bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)) < 0 ||
+        set_nonblocking(fd) < 0 || bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
         listen(fd, MAX_CLIENTS) < 0) {
         perror("listener");
         close(fd);
@@ -97,6 +94,12 @@ int main(int argc, char **argv) {
     }
     if (storage_init() != RESULT_OK) {
         fprintf(stderr, "Storage init failed\n");
+        close(fd);
+        db_close();
+        return 1;
+    }
+    if (storage_recover_trash() != RESULT_OK) {
+        fprintf(stderr, "Storage recovery failed\n");
         close(fd);
         db_close();
         return 1;

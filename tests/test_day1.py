@@ -1,4 +1,5 @@
 import json
+import hashlib
 import pathlib
 import signal
 import socket
@@ -42,7 +43,7 @@ class ServerTest(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(('127.0.0.1',0))
             self.port = probe.getsockname()[1]
-        self.process = subprocess.Popen([str(ROOT/'server/file_server'),str(self.port),str(self.db)],stdout=subprocess.DEVNULL)
+        self.process = subprocess.Popen([str(ROOT/'server/file_server'),str(self.port),str(self.db)],stdout=subprocess.DEVNULL,cwd=self.temp.name)
         self.addCleanup(self.stop)
         for _ in range(100):
             try:
@@ -148,7 +149,7 @@ class ServerTest(unittest.TestCase):
             salt2=db.execute('SELECT salt FROM users WHERE username=?',('hoang',)).fetchone()[0]
             self.assertNotEqual(salt,salt2)
         self.stop()
-        self.process=subprocess.Popen([str(ROOT/'server/file_server'),str(self.port),str(self.db)],stdout=subprocess.DEVNULL)
+        self.process=subprocess.Popen([str(ROOT/'server/file_server'),str(self.port),str(self.db)],stdout=subprocess.DEVNULL,cwd=self.temp.name)
         for _ in range(100):
             try:
                 with self.connect(): break
@@ -197,3 +198,87 @@ class ServerTest(unittest.TestCase):
                 if cursor is None:
                     break
             self.assertEqual(seen,made)
+
+    def test_json_nul_escape(self):
+        """Hai dấu gạch chéo là text hợp lệ; NUL thật và escape NUL bị từ chối."""
+        with self.connect() as sock:
+            good = b'{"cmd":"PING","args":{"note":"\\\\u0000"}}'
+            sock.sendall(frame(good))
+            self.assertTrue(response(sock)['ok'])
+            for bad in (b'{"cmd":"PING","args":{"note":"\\u0000"}}',
+                        b'{"cmd":"PING","args":{"note":"\x00"}}'):
+                sock.sendall(frame(bad))
+                self.assertEqual(response(sock)['code'], 'BAD_REQUEST')
+
+    def test_day3_list_large_page(self):
+        """LIST tự chia trang trước khi response vượt 16 KiB."""
+        with self.connect() as sock:
+            self.request(sock, 'REGISTER', {'username':'longlist','password':'password123'})
+            self.request(sock, 'LOGIN', {'username':'longlist','password':'password123'})
+            for index in range(100):
+                name = f'{index:03d}-' + 'x' * 240
+                self.assertTrue(self.request(sock, 'MKDIR', {'name':name})['ok'])
+            seen = []
+            cursor = 0
+            while True:
+                page = self.request(sock, 'LIST', {'limit':100,'after_id':cursor})['data']
+                seen.extend(item['id'] for item in page['items'])
+                cursor = page['next_after_id']
+                if cursor is None:
+                    break
+            self.assertEqual(len(seen), 100)
+            self.assertEqual(len(seen), len(set(seen)))
+
+    def test_day4_delete_move_copy_audit(self):
+        """Fixture blob thật, kiểm COPY độc lập, MOVE/DELETE và cwd của hai phiên."""
+        with self.connect() as a, self.connect() as second, self.connect() as b:
+            self.request(a, 'REGISTER', {'username':'owner','password':'password123'})
+            self.request(b, 'REGISTER', {'username':'other','password':'password123'})
+            profile = self.request(a, 'LOGIN', {'username':'owner','password':'password123'})['data']
+            root = profile['root_id']
+            self.request(second, 'LOGIN', {'username':'owner','password':'password123'})
+            self.request(b, 'LOGIN', {'username':'other','password':'password123'})
+            folder = self.request(a, 'MKDIR', {'name':'folder'})['data']['id']
+            child = self.request(a, 'MKDIR', {'parent_id':folder,'name':'child'})['data']['id']
+            self.assertEqual(self.request(a, 'MOVE', {'id':folder,'dest_parent_id':child})['code'],
+                             'BAD_REQUEST')
+            content = bytes([0, 1, 10, 255]) * 524288
+            key = 'a' * 64
+            (pathlib.Path(self.temp.name)/'storage/blobs'/f'{key}.bin').write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            with sqlite3.connect(self.db) as db:
+                file_id = db.execute(
+                    "INSERT INTO resources(owner_id,parent_id,name,kind,size,storage_key,sha256) "
+                    "VALUES(?,?,'sample','FILE',?,?,?)",
+                    (profile['id'],folder,len(content),key,digest)).lastrowid
+            self.assertEqual(self.request(b, 'DELETE', {'id':file_id})['code'], 'FORBIDDEN')
+            self.assertEqual(self.request(a, 'DELETE', {'id':folder})['code'], 'CONFLICT')
+            a.sendall(frame(json.dumps({'cmd':'COPY','args':
+                                        {'id':file_id,'dest_parent_id':root}}).encode()))
+            second.sendall(frame())
+            self.assertTrue(response(second)['ok'])
+            copied = response(a)
+            self.assertTrue(copied['ok'])
+            copy_id = copied['data']['id']
+            with sqlite3.connect(self.db) as db:
+                copied_key, copied_hash = db.execute(
+                    'SELECT storage_key,sha256 FROM resources WHERE id=?',(copy_id,)).fetchone()
+            self.assertNotEqual(copied_key, key)
+            self.assertEqual(copied_hash, digest)
+            self.assertEqual((pathlib.Path(self.temp.name)/'storage/blobs'/f'{copied_key}.bin').read_bytes(),
+                             content)
+            self.assertTrue(self.request(a, 'DELETE', {'id':copy_id})['ok'])
+            self.assertTrue(self.request(a, 'MOVE', {'id':file_id,'dest_parent_id':root})['ok'])
+            self.assertTrue(self.request(a, 'DELETE', {'id':child})['ok'])
+            self.assertTrue(self.request(a, 'CWD', {'id':folder})['ok'])
+            self.assertTrue(self.request(second, 'CWD', {'id':folder})['ok'])
+            self.assertTrue(self.request(a, 'DELETE', {'id':folder})['ok'])
+            self.assertTrue(self.request(a, 'MKDIR', {'name':'after-delete'})['ok'])
+            self.assertTrue(self.request(second, 'MKDIR', {'name':'second-after-delete'})['ok'])
+            with sqlite3.connect(self.db) as db:
+                names = {row[0] for row in db.execute(
+                    'SELECT name FROM resources WHERE parent_id=?',(root,))}
+                self.assertIn('after-delete', names)
+                self.assertIn('second-after-delete', names)
+                self.assertGreater(db.execute(
+                    "SELECT count(*) FROM audit_logs WHERE action='COPY' AND result='OK'").fetchone()[0],0)

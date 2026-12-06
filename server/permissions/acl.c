@@ -1,60 +1,143 @@
 #include "acl.h"
-#include "../resources/resource.h"
 #include "../database/db.h"
+#include "../resources/resource.h"
 #include <sqlite3.h>
 
-/* Kiểm bit ACL tại chính resource; owner được toàn quyền, PUBLIC chỉ r/x.
- * user/resource phải dương; trả OK/FORBIDDEN/NOT_FOUND/IO_ERROR. */
-static Result local_permission(int64_t user,int64_t id,int bits) {
-    Resource r; Result result=resource_get(id,&r);
-    if(result!=RESULT_OK) return result;
-    if(r.owner_id==user) return RESULT_OK;
-    if(r.visibility==PUBLIC) {
-        int granted=r.kind==RESOURCE_DIR?PERM_R|PERM_X:PERM_R;
-        return (granted&bits)==bits?RESULT_OK:FORBIDDEN;
+/**
+ * @brief Kiểm các bit quyền được cấp ngay trên một tài nguyên.
+ *
+ * Owner có toàn quyền tại chính tài nguyên. PUBLIC chỉ cấp quyền đọc;
+ * thư mục PUBLIC còn cho phép duyệt. SHARED đọc bit từ bảng acl.
+ * Hàm này chưa kiểm đường đi qua các thư mục cha.
+ *
+ * @param[in] user ID người dùng đã đăng nhập.
+ * @param[in] resource Tài nguyên cần kiểm.
+ * @param[in] required Các bit r/w/x cần có.
+ * @return RESULT_OK nếu đủ quyền, FORBIDDEN nếu thiếu,
+ *         IO_ERROR nếu SQLite lỗi.
+ */
+static Result local_permission(int64_t user, const Resource *resource, int required) {
+    if (resource->owner_id == user) {
+        return RESULT_OK;
     }
-    if(r.visibility==PRIVATE) return FORBIDDEN;
-    sqlite3_stmt *s=NULL;
-    if(sqlite3_prepare_v2(db_handle(),"SELECT permissions FROM acl WHERE resource_id=? AND user_id=?",-1,&s,NULL)!=SQLITE_OK) return IO_ERROR;
-    sqlite3_bind_int64(s,1,id); sqlite3_bind_int64(s,2,user);
-    int step=sqlite3_step(s);
-    result=step==SQLITE_ROW?((sqlite3_column_int(s,0)&bits)==bits?RESULT_OK:FORBIDDEN):
-           step==SQLITE_DONE?FORBIDDEN:IO_ERROR;
-    sqlite3_finalize(s); return result;
+    if (resource->visibility == PRIVATE) {
+        return FORBIDDEN;
+    }
+    if (resource->visibility == PUBLIC) {
+        int granted = PERM_R;
+        if (resource->kind == RESOURCE_DIR) {
+            granted |= PERM_X;
+        }
+        return (granted & required) == required ? RESULT_OK : FORBIDDEN;
+    }
+
+    /* Prepared statement giữ user/resource ID ngoài chuỗi SQL. */
+    sqlite3_stmt *statement = NULL;
+    const char *sql = "SELECT permissions FROM acl WHERE resource_id=? AND user_id=?";
+    if (sqlite3_prepare_v2(db_handle(), sql, -1, &statement, NULL) != SQLITE_OK) {
+        return IO_ERROR;
+    }
+    sqlite3_bind_int64(statement, 1, resource->id);
+    sqlite3_bind_int64(statement, 2, user);
+    int step = sqlite3_step(statement);
+    Result result = IO_ERROR;
+    if (step == SQLITE_ROW) {
+        int granted = sqlite3_column_int(statement, 0);
+        result = (granted & required) == required ? RESULT_OK : FORBIDDEN;
+    } else if (step == SQLITE_DONE) {
+        result = FORBIDDEN;
+    }
+    sqlite3_finalize(statement);
+    return result;
 }
 
-/* Kiểm quyền theo action trên resource. Direct share/PUBLIC là điểm bắt đầu;
- * tài nguyên dưới nó cần x trên từng cha cho tới mount đó. Không cấp ngầm
- * quyền cho con. Trả OK/FORBIDDEN/NOT_FOUND/IO_ERROR/BAD_REQUEST. */
-Result acl_can(int64_t user_id,int64_t resource_id,Action action) {
-    if(user_id<=0 || resource_id<=0) return BAD_REQUEST;
-    Resource r; Result result=resource_get(resource_id,&r);
-    if(result!=RESULT_OK) return result;
-    int bits=0;
-    switch(action) {
-    case ACTION_READ: bits=PERM_R; break;
-    case ACTION_TRAVERSE: bits=PERM_X; break;
-    case ACTION_LIST: bits=PERM_R|PERM_X; break;
-    case ACTION_WRITE: bits=PERM_W; break;
-    case ACTION_CREATE: bits=PERM_W|PERM_X; break;
-    case ACTION_COPY: bits=PERM_R; break;
-    case ACTION_RENAME: case ACTION_DELETE: case ACTION_MOVE: case ACTION_SHARE:
-        if(r.owner_id!=user_id) return FORBIDDEN;
-        bits=PERM_W; break;
-    default: return FORBIDDEN;
+/**
+ * @brief Kiểm quyền trên tài nguyên và quyền duyệt trên đường tới nó.
+ *
+ * Tài nguyên được cấp trực tiếp bằng SHARED/PUBLIC là điểm bắt đầu truy cập;
+ * không tiết lộ các thư mục riêng tư phía trên. Với tài nguyên khác,
+ * kiểm x từng thư mục cha đến root của user hoặc điểm chia sẻ hợp lệ.
+ * Owner của một mục trong cây người khác vẫn phải có x trên các thư mục cha.
+ *
+ * @param[in] user_id ID từ phiên TCP đã xác thực.
+ * @param[in] resource_id ID tài nguyên cần thao tác.
+ * @param[in] action Hành động quy đổi thành bit quyền.
+ * @return RESULT_OK nếu được phép, FORBIDDEN nếu bị từ chối,
+ *         NOT_FOUND nếu ID mất, BAD_REQUEST nếu ID sai,
+ *         IO_ERROR nếu truy vấn SQLite lỗi.
+ */
+Result acl_can(int64_t user_id, int64_t resource_id, Action action) {
+    if (user_id <= 0 || resource_id <= 0) {
+        return BAD_REQUEST;
     }
-    result=local_permission(user_id,resource_id,bits);
-    if(result!=RESULT_OK) return result;
-    /* Bắt đầu tại resource được share trực tiếp hoặc thuộc user. */
-    if(r.owner_id==user_id || (r.visibility!=PRIVATE && local_permission(user_id,r.id,PERM_R)==RESULT_OK)) return RESULT_OK;
-    int64_t parent=r.parent_id;
-    while(parent>0) {
-        Resource ancestor; result=resource_get(parent,&ancestor);
-        if(result!=RESULT_OK) return result;
-        result=local_permission(user_id,parent,PERM_X);
-        if(result!=RESULT_OK) return result;
-        if(ancestor.owner_id==user_id || ancestor.visibility!=PRIVATE) return RESULT_OK;
-        parent=ancestor.parent_id;
+    Resource resource;
+    Result result = resource_get(resource_id, &resource);
+    if (result != RESULT_OK) {
+        return result;
+    }
+
+    int required = 0;
+    switch (action) {
+    case ACTION_READ:
+    case ACTION_COPY:
+        required = PERM_R;
+        break;
+    case ACTION_TRAVERSE:
+        required = PERM_X;
+        break;
+    case ACTION_LIST:
+        required = PERM_R | PERM_X;
+        break;
+    case ACTION_WRITE:
+        required = PERM_W;
+        break;
+    case ACTION_CREATE:
+        required = PERM_W | PERM_X;
+        break;
+    case ACTION_RENAME:
+    case ACTION_DELETE:
+    case ACTION_MOVE:
+    case ACTION_SHARE:
+        if (resource.owner_id != user_id) {
+            return FORBIDDEN;
+        }
+        required = PERM_W;
+        break;
+    default:
+        return FORBIDDEN;
+    }
+
+    result = local_permission(user_id, &resource, required);
+    if (result != RESULT_OK) {
+        return result;
+    }
+    /* Shared/Public trực tiếp mở một điểm truy cập, kể cả khi cha PRIVATE. */
+    if (resource.owner_id != user_id && resource.visibility != PRIVATE) {
+        return RESULT_OK;
+    }
+    if (resource.parent_id == 0 && resource.owner_id == user_id) {
+        return RESULT_OK;
+    }
+
+    int64_t parent_id = resource.parent_id;
+    while (parent_id > 0) {
+        Resource parent;
+        result = resource_get(parent_id, &parent);
+        if (result != RESULT_OK) {
+            return result;
+        }
+        if (parent.kind != RESOURCE_DIR) {
+            return FORBIDDEN;
+        }
+        result = local_permission(user_id, &parent, PERM_X);
+        if (result != RESULT_OK) {
+            return result;
+        }
+        if ((parent.owner_id == user_id && parent.parent_id == 0) ||
+            (parent.owner_id != user_id && parent.visibility != PRIVATE)) {
+            return RESULT_OK;
+        }
+        parent_id = parent.parent_id;
     }
     return FORBIDDEN;
 }

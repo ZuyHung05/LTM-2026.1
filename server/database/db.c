@@ -4,11 +4,13 @@
 
 static sqlite3 *connection;
 
-/*
- * Chức năng: đọc file schema nhỏ vào một chuỗi có byte NUL kết thúc.
+/**
+ * @brief đọc file schema nhỏ vào một chuỗi có byte NUL kết thúc.
  * Đầu vào: path thuộc caller, trỏ đến file SQL cần đọc.
  * Đầu ra: con trỏ thuộc caller và phải free; NULL khi mở/đọc/cấp phát lỗi.
  * Hàm luôn đóng FILE trước khi trả, không sửa file SQL.
+ * @param[in] path đường dẫn thuộc caller.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
 static char *read_schema(const char *path) {
     FILE *file = fopen(path, "rb");
@@ -43,11 +45,14 @@ static char *read_schema(const char *path) {
     return sql;
 }
 
-/*
- * Chức năng: mở DB và tạo schema phiên bản 1 nếu DB hoàn toàn rỗng.
+/**
+ * @brief mở DB và tạo schema phiên bản 1 nếu DB hoàn toàn rỗng.
  * Đầu vào: path của DB và schema_path của file SQL, đều thuộc caller.
  * Đầu ra: 0 thành công, -1 khi mở/kiểm tra/tạo schema lỗi.
  * Thành công module giữ một connection đến db_close; lỗi tự đóng connection.
+ * @param[in] path đường dẫn thuộc caller.
+ * @param[in] schema_path đường dẫn schema SQL.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
 int db_open(const char *path, const char *schema_path) {
     if (connection != NULL) {
@@ -57,15 +62,13 @@ int db_open(const char *path, const char *schema_path) {
         goto fail;
     }
     sqlite3_busy_timeout(connection, 100);
-    if (sqlite3_exec(connection, "PRAGMA foreign_keys=ON", NULL, NULL, NULL)
-        != SQLITE_OK) {
+    if (sqlite3_exec(connection, "PRAGMA foreign_keys=ON", NULL, NULL, NULL) != SQLITE_OK) {
         goto fail;
     }
 
     /* DB cũ phải đúng version; không tự áp schema lên cấu trúc chưa biết. */
     sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(connection, "PRAGMA user_version", -1,
-                           &statement, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(connection, "PRAGMA user_version", -1, &statement, NULL) != SQLITE_OK) {
         goto fail;
     }
     int step = sqlite3_step(statement);
@@ -77,17 +80,14 @@ int db_open(const char *path, const char *schema_path) {
     statement = NULL;
 
     if (version == 1) {
-        const char *check_tables =
-            "SELECT count(*) FROM sqlite_master "
-            "WHERE type='table' AND name IN "
-            "('users','resources','acl','audit_logs')";
-        if (sqlite3_prepare_v2(connection, check_tables, -1,
-                               &statement, NULL) != SQLITE_OK) {
+        const char *check_tables = "SELECT count(*) FROM sqlite_master "
+                                   "WHERE type='table' AND name IN "
+                                   "('users','resources','acl','audit_logs')";
+        if (sqlite3_prepare_v2(connection, check_tables, -1, &statement, NULL) != SQLITE_OK) {
             goto fail;
         }
         step = sqlite3_step(statement);
-        int valid = step == SQLITE_ROW &&
-                    sqlite3_column_int(statement, 0) == 4;
+        int valid = step == SQLITE_ROW && sqlite3_column_int(statement, 0) == 4;
         sqlite3_finalize(statement);
         if (!valid) {
             goto fail;
@@ -99,16 +99,13 @@ int db_open(const char *path, const char *schema_path) {
     }
 
     /* Version 0 chỉ được khởi tạo khi DB chưa có bảng ứng dụng. */
-    const char *count_tables =
-        "SELECT count(*) FROM sqlite_master "
-        "WHERE type='table' AND name NOT LIKE 'sqlite_%'";
-    if (sqlite3_prepare_v2(connection, count_tables, -1,
-                           &statement, NULL) != SQLITE_OK) {
+    const char *count_tables = "SELECT count(*) FROM sqlite_master "
+                               "WHERE type='table' AND name NOT LIKE 'sqlite_%'";
+    if (sqlite3_prepare_v2(connection, count_tables, -1, &statement, NULL) != SQLITE_OK) {
         goto fail;
     }
     step = sqlite3_step(statement);
-    int empty = step == SQLITE_ROW &&
-                sqlite3_column_int(statement, 0) == 0;
+    int empty = step == SQLITE_ROW && sqlite3_column_int(statement, 0) == 0;
     sqlite3_finalize(statement);
     if (!empty) {
         goto fail;
@@ -118,19 +115,15 @@ int db_open(const char *path, const char *schema_path) {
     if (schema == NULL) {
         goto fail;
     }
-    int success = sqlite3_exec(connection, "BEGIN IMMEDIATE", NULL, NULL, NULL)
-                  == SQLITE_OK;
+    int success = sqlite3_exec(connection, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
     if (success) {
-        success = sqlite3_exec(connection, schema, NULL, NULL, NULL)
-                  == SQLITE_OK;
+        success = sqlite3_exec(connection, schema, NULL, NULL, NULL) == SQLITE_OK;
     }
     if (success) {
-        success = sqlite3_exec(connection, "PRAGMA user_version=1", NULL,
-                               NULL, NULL) == SQLITE_OK;
+        success = sqlite3_exec(connection, "PRAGMA user_version=1", NULL, NULL, NULL) == SQLITE_OK;
     }
     if (success) {
-        success = sqlite3_exec(connection, "COMMIT", NULL, NULL, NULL)
-                  == SQLITE_OK;
+        success = sqlite3_exec(connection, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
     }
     if (!success) {
         sqlite3_exec(connection, "ROLLBACK", NULL, NULL, NULL);
@@ -149,17 +142,16 @@ fail:
     return -1;
 }
 
-/*
- * Chức năng: cho auth module mượn connection đang mở.
+/**
+ * @brief cho auth module mượn connection đang mở.
  * Đầu vào: không có; chỉ gọi sau db_open thành công.
  * Đầu ra: con trỏ mượn, không được sqlite3_close ở caller.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
-sqlite3 *db_handle(void) {
-    return connection;
-}
+sqlite3 *db_handle(void) { return connection; }
 
-/*
- * Chức năng: đóng connection do module sở hữu sau khi các client đã dọn.
+/**
+ * @brief đóng connection do module sở hữu sau khi các client đã dọn.
  * Đầu vào/đầu ra: không có; gọi lặp lại khi connection NULL cũng an toàn.
  */
 void db_close(void) {

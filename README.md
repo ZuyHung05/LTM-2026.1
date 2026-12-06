@@ -1,6 +1,6 @@
 # IT4062 — File Server nhóm 6
 
-Hưng: nền mạng/resource/auth. Hoàng: ACL/transfer/Web. Server C dùng TCP non-blocking, `select()`, TLP và SQLite. Đã có PING, REGISTER, LOGIN, LOGOUT, GET_PROFILE, UPDATE_PROFILE, LIST, CWD, MKDIR, RENAME. Storage/locks/reservation và ACL tối thiểu đã có source; upload/download chưa nối vào dispatcher.
+Hưng: nền mạng/resource/auth/CRUD. Hoàng: ACL/transfer/Web. Server C dùng TCP non-blocking, `select()`, TLP và SQLite. Đã có PING, REGISTER, LOGIN, LOGOUT, GET_PROFILE, UPDATE_PROFILE, LIST, CWD, MKDIR, RENAME, DELETE, MOVE, COPY file và audit. Storage/locks/reservation và ACL tối thiểu đã có source; upload/download chưa nối vào dispatcher.
 
 ## Build và chạy trên Ubuntu/WSL
 
@@ -18,7 +18,7 @@ make -C server test
 make -C server clean
 ```
 
-CLI: `./server/file_server [port] [db_path] [schema_path]`. Mặc định port 1234, DB `file_server.db` trong thư mục làm việc, schema cạnh file thực thi (`server/database/schema.sql`). DB tạo lúc khởi động và giữ tài khoản qua restart. Server bind IPv4 INADDR_ANY, tối đa 30 TCP slots. SIGINT/SIGTERM dừng server và đóng socket; chưa có audit DB.
+CLI: `./server/file_server [port] [db_path] [schema_path]`. Mặc định port 1234, DB `file_server.db` trong thư mục làm việc, schema cạnh file thực thi (`server/database/schema.sql`). DB tạo lúc khởi động và giữ tài khoản qua restart. Server bind IPv4 INADDR_ANY, tối đa 30 TCP slots. SIGINT/SIGTERM dừng server và đóng socket; thao tác auth/resource ghi vào `audit_logs`.
 
 ## Nội dung
 
@@ -28,7 +28,7 @@ CLI: `./server/file_server [port] [db_path] [schema_path]`. Mặc định port 1
 
 ## Kiểm chứng hiện tại
 
-Đã chạy trên macOS: C test parser/queue và Python test schema pass; toàn bộ source C đã qua kiểm tra cú pháp với header cJSON tạm. Mac hiện thiếu pkg-config/cJSON nên chưa build toàn server hoặc chạy integration TCP ngày 3. Cần chạy `make -C server test` trên Linux/WSL trước khi nghiệm thu. PBKDF2 chạy đồng bộ trong event loop nên cần đo độ trễ PING của client khác khi đăng ký/đăng nhập.
+Đã chạy trên macOS: C test frame/stream, resource ngày 3, storage và DELETE/MOVE/COPY ngày 4 pass; Python test schema pass. Toàn bộ source C đã qua kiểm tra cú pháp với header cJSON tạm. Mac hiện thiếu pkg-config/cJSON nên chưa build toàn server hoặc chạy integration TCP. Cần chạy `make -C server test` trên Linux/WSL trước khi nghiệm thu. PBKDF2 chạy đồng bộ trong event loop nên cần đo độ trễ PING của client khác khi đăng ký/đăng nhập.
 
 ## Tham khảo
 
