@@ -1,22 +1,24 @@
 #include "auth.h"
-#include "hash.h"
 #include "../database/db.h"
+#include "hash.h"
 #include <openssl/crypto.h>
 #include <string.h>
 
-/*
- * Chức năng: đọc thông tin công khai của user và thư mục root tương ứng.
+/**
+ * @brief đọc thông tin công khai của user và thư mục root tương ứng.
  * Đầu vào: user_id là ID đã có trong DB; out là vùng ghi thuộc caller.
  * Đầu ra: RESULT_OK khi tìm đủ user/root, NOT_FOUND khi không có,
  * IO_ERROR khi SQLite lỗi hoặc dữ liệu DB không vừa vùng Profile.
  * Hàm tự finalize statement; chỉ ghi out khi toàn bộ dữ liệu hợp lệ.
+ * @param[in] user_id ID người dùng đã xác thực.
+ * @param[out] out vùng ghi kết quả do caller cấp.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
 Result auth_profile(int64_t user_id, Profile *out) {
-    const char *sql =
-        "SELECT u.id, u.username, u.display_name, r.id "
-        "FROM users AS u "
-        "JOIN resources AS r ON r.owner_id = u.id AND r.parent_id IS NULL "
-        "WHERE u.id = ?";
+    const char *sql = "SELECT u.id, u.username, u.display_name, r.id "
+                      "FROM users AS u "
+                      "JOIN resources AS r ON r.owner_id = u.id AND r.parent_id IS NULL "
+                      "WHERE u.id = ?";
     sqlite3_stmt *statement = NULL;
 
     if (sqlite3_prepare_v2(db_handle(), sql, -1, &statement, NULL) != SQLITE_OK) {
@@ -24,7 +26,8 @@ Result auth_profile(int64_t user_id, Profile *out) {
     }
     sqlite3_bind_int64(statement, 1, user_id);
 
-    /* step trả ROW khi có dữ liệu, DONE khi không tìm thấy, mã khác khi DB lỗi. */
+    /* step trả ROW khi có dữ liệu, DONE khi không tìm thấy, mã khác khi DB lỗi.
+     */
     int step = sqlite3_step(statement);
     Result result = IO_ERROR;
     if (step == SQLITE_DONE) {
@@ -32,8 +35,7 @@ Result auth_profile(int64_t user_id, Profile *out) {
     } else if (step == SQLITE_ROW) {
         const unsigned char *name = sqlite3_column_text(statement, 1);
         const unsigned char *display = sqlite3_column_text(statement, 2);
-        if (name != NULL && display != NULL &&
-            strlen((const char *)name) < sizeof(out->username) &&
+        if (name != NULL && display != NULL && strlen((const char *)name) < sizeof(out->username) &&
             strlen((const char *)display) < sizeof(out->display_name)) {
             Profile value = {0};
             value.id = sqlite3_column_int64(statement, 0);
@@ -49,12 +51,16 @@ Result auth_profile(int64_t user_id, Profile *out) {
     return result;
 }
 
-/*
- * Chức năng: tạo tài khoản và root riêng của tài khoản đó.
+/**
+ * @brief tạo tài khoản và root riêng của tài khoản đó.
  * Đầu vào: username/password hợp lệ, thuộc caller; out là vùng nhận Profile.
  * Đầu ra: RESULT_OK, CONFLICT nếu trùng username, INTERNAL_ERROR nếu hash lỗi,
  * hoặc IO_ERROR khi DB lỗi. Không để lại user thiếu root nếu bước sau thất bại.
  * Hash/salt là dữ liệu tạm; statement và transaction được dọn trong hàm.
+ * @param[in] username tên người dùng thuộc caller.
+ * @param[in] password mật khẩu thuộc caller.
+ * @param[out] out vùng ghi kết quả do caller cấp.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
 Result auth_register(const char *username, const char *password, Profile *out) {
     uint8_t salt[SALT_LEN];
@@ -71,9 +77,8 @@ Result auth_register(const char *username, const char *password, Profile *out) {
 
     Result result = IO_ERROR;
     sqlite3_stmt *statement = NULL;
-    const char *insert_user =
-        "INSERT INTO users(username, salt, password_hash, iterations) "
-        "VALUES(?, ?, ?, ?)";
+    const char *insert_user = "INSERT INTO users(username, salt, password_hash, iterations) "
+                              "VALUES(?, ?, ?, ?)";
     if (sqlite3_prepare_v2(db, insert_user, -1, &statement, NULL) != SQLITE_OK) {
         goto finish;
     }
@@ -94,9 +99,8 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     sqlite3_finalize(statement);
     statement = NULL;
 
-    const char *insert_root =
-        "INSERT INTO resources(owner_id, parent_id, name, kind, visibility) "
-        "VALUES(?, NULL, 'root', 'DIR', 'PRIVATE')";
+    const char *insert_root = "INSERT INTO resources(owner_id, parent_id, name, kind, visibility) "
+                              "VALUES(?, NULL, 'root', 'DIR', 'PRIVATE')";
     if (sqlite3_prepare_v2(db, insert_root, -1, &statement, NULL) != SQLITE_OK) {
         goto finish;
     }
@@ -124,17 +128,20 @@ finish:
     return result;
 }
 
-/*
- * Chức năng: xác thực username/password rồi lấy profile và root.
+/**
+ * @brief xác thực username/password rồi lấy profile và root.
  * Đầu vào: chuỗi mượn từ request đã được validate; out thuộc caller.
  * Đầu ra: RESULT_OK khi đúng, UNAUTHENTICATED khi user/password sai,
  * IO_ERROR khi DB/hash lỗi; auth_profile có thể trả NOT_FOUND nếu thiếu root.
  * Statement được finalize trước khi trả; không lưu password vào session/DB.
+ * @param[in] username tên người dùng thuộc caller.
+ * @param[in] password mật khẩu thuộc caller.
+ * @param[out] out vùng ghi kết quả do caller cấp.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
 Result auth_login(const char *username, const char *password, Profile *out) {
-    const char *sql =
-        "SELECT id, salt, password_hash, iterations "
-        "FROM users WHERE username = ?";
+    const char *sql = "SELECT id, salt, password_hash, iterations "
+                      "FROM users WHERE username = ?";
     sqlite3_stmt *statement = NULL;
     if (sqlite3_prepare_v2(db_handle(), sql, -1, &statement, NULL) != SQLITE_OK) {
         return IO_ERROR;
@@ -149,12 +156,10 @@ Result auth_login(const char *username, const char *password, Profile *out) {
     } else if (step == SQLITE_ROW) {
         const void *salt = sqlite3_column_blob(statement, 1);
         const void *hash = sqlite3_column_blob(statement, 2);
-        if (salt != NULL && hash != NULL &&
-            sqlite3_column_bytes(statement, 1) == SALT_LEN &&
+        if (salt != NULL && hash != NULL && sqlite3_column_bytes(statement, 1) == SALT_LEN &&
             sqlite3_column_bytes(statement, 2) == HASH_LEN) {
             int iterations = sqlite3_column_int(statement, 3);
-            int match = password_verify(password, strlen(password), salt, hash,
-                                        iterations);
+            int match = password_verify(password, strlen(password), salt, hash, iterations);
             if (match == 1) {
                 result = RESULT_OK;
             } else if (match == 0) {
@@ -171,14 +176,18 @@ Result auth_login(const char *username, const char *password, Profile *out) {
     return auth_profile(user_id, out);
 }
 
-/*
- * Chức năng: sửa display_name của user đã xác thực rồi đọc lại profile.
- * Đầu vào: user_id từ session, display_name hợp lệ thuộc caller, out thuộc caller.
- * Đầu ra: RESULT_OK, NOT_FOUND nếu user/root không có, IO_ERROR khi SQLite lỗi.
- * Statement được finalize trong hàm; không đổi username hay mật khẩu.
+/**
+ * @brief sửa display_name của user đã xác thực rồi đọc lại profile.
+ * Đầu vào: user_id từ session, display_name hợp lệ thuộc caller, out thuộc
+ * caller. Đầu ra: RESULT_OK, NOT_FOUND nếu user/root không có, IO_ERROR khi
+ * SQLite lỗi. Statement được finalize trong hàm; không đổi username hay mật
+ * khẩu.
+ * @param[in] user_id ID người dùng đã xác thực.
+ * @param[in] display_name tên hiển thị mới.
+ * @param[out] out vùng ghi kết quả do caller cấp.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
-Result auth_update_profile(int64_t user_id, const char *display_name,
-                           Profile *out) {
+Result auth_update_profile(int64_t user_id, const char *display_name, Profile *out) {
     sqlite3_stmt *statement = NULL;
     const char *sql = "UPDATE users SET display_name = ? WHERE id = ?";
     if (sqlite3_prepare_v2(db_handle(), sql, -1, &statement, NULL) != SQLITE_OK) {

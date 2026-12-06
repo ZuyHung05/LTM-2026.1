@@ -14,13 +14,23 @@ Ngày 2 phần Hưng: `REGISTER` và `LOGIN` nhận `username,password`; `REGIST
 
 Username 3–32 ký tự ASCII chữ/số/gạch dưới; password 8–128 byte; display_name tối đa 100 byte UTF-8 và được phép rỗng. Trường thiếu/sai kiểu trả BAD_REQUEST. DB SQLite tạo từ schema khi khởi động, một root PRIVATE/owner; user và root commit cùng transaction. Hash dùng salt 16 byte, PBKDF2-HMAC-SHA256 600000 vòng, 32 byte. Một user có thể login nhiều socket độc lập.
 
-Trạng thái nghiệm thu: SQLite/auth đã qua harness local trên macOS; chưa build toàn server hoặc chạy TCP integration/Linux. Phần Hoàng (ACL, seed A/B/C, TCP client, bridge) chưa tích hợp.
+Trạng thái nghiệm thu: SQLite/auth và các test C độc lập đã qua trên macOS; chưa build toàn server hoặc chạy TCP integration/Linux. Phần Hoàng (transfer, TCP client, bridge) chưa tích hợp.
 
 ## Ngày 3 phần Hưng đã có trong source
 
 `LIST`, `CWD`, `MKDIR`, `RENAME` nhận REQUEST JSON và yêu cầu LOGIN. ID là số nguyên dương; `after_id` của LIST nhận 0. `parent_id` bỏ qua ở LIST/MKDIR nghĩa là `cwd_id` của socket. `LIST` mặc định 50 mục, tối đa 100, sắp xếp ID tăng dần; response `data.items` gồm `id,parent_id,owner_id,name,kind,visibility,size`, `next_after_id` là ID cuối đã xét hoặc `null` khi hết. Mục không được quyền xem bị lọc. `CWD {id}` trả `{cwd_id}`. `MKDIR {parent_id?,name}` trả `{id}`. `RENAME {id,name}` trả `{id,name}`; chỉ đổi metadata, root không đổi tên được.
 
-Tên dài 1–255 byte, không nhận `.`, `..`, slash, backslash hay control. Trùng tên trả CONFLICT, tài nguyên bận trả BUSY. ACL tối thiểu có owner, PRIVATE, SHARED từ bảng `acl`, PUBLIC đọc/duyệt. LIST cần `r+x`, CWD cần `x`, MKDIR cần `w+x` trên cha, RENAME cần owner và `w+x` trên cha. Chưa có GRANT/REVOKE; test tạo fixture ACL qua SQLite. API storage/lock/reservation và `resource_commit_upload` đã viết cho Hoàng gọi; giao thức UPLOAD vẫn chờ transfer tích hợp. Nghiệm thu Linux/TCP thực tế còn cần build và chạy test với đủ cJSON/OpenSSL/pkg-config.
+Tên dài 1–255 byte, không nhận `.`, `..`, slash, backslash hay control. Trùng tên trả CONFLICT, tài nguyên bận trả BUSY. ACL tối thiểu có owner, PRIVATE, SHARED từ bảng `acl`, PUBLIC đọc/duyệt. LIST cần `r+x`, CWD cần `x`, MKDIR cần `w+x` trên cha, RENAME cần owner và `w+x` trên cha. Owner của tài nguyên nằm dưới thư mục người khác vẫn cần `x` trên từng thư mục cha; truy cập trực tiếp một tài nguyên SHARED/PUBLIC được xem là điểm bắt đầu, không lộ các cha PRIVATE. Chưa có GRANT/REVOKE; test tạo fixture ACL qua SQLite. API storage/lock/reservation và `resource_commit_upload` đã viết cho Hoàng gọi; `storage_open_blob(key,&file)` bổ sung cách mở blob chỉ đọc chung cho COPY/DOWNLOAD, caller phải `fclose`. Giao thức UPLOAD vẫn chờ transfer tích hợp. Nghiệm thu Linux/TCP thực tế còn cần build và chạy test với đủ cJSON/OpenSSL/pkg-config.
+
+## Ngày 4 phần Hưng
+
+`DELETE {id}` yêu cầu owner và `w+x` ở cha; root bị từ chối, thư mục ngày 4 phải rỗng, lock/reservation trong cây trả `BUSY`. Thành công trả `{id,cleanup_pending}`. File được chuyển vào `storage/trash` trước khi xóa metadata; `cleanup_pending:true` nghĩa là xóa logic đã thành công và rác sẽ được dọn khi khởi động lại. Xóa thư mục đang là cwd đặt cwd của mọi phiên liên quan về root riêng của họ.
+
+`MOVE {id,dest_parent_id}` yêu cầu owner nguồn và `w+x` ở cha nguồn/đích. Không nhận root, self hoặc descendant; tên trùng trả `CONFLICT`. Thành công trả `{id,parent_id}` và chỉ đổi `parent_id` trong SQLite, giữ nguyên blob và ID.
+
+`COPY {id,dest_parent_id}` ngày 4 chỉ nhận FILE. Server kiểm quyền đọc nguồn và tạo ở đích, giữ read lock/reservation, copy tối đa 64 KiB mỗi lượt event loop. Client nhận đúng một RESPONSE cuối `{id}` khi metadata và blob độc lập đã commit, hoặc lỗi nếu job thất bại. Không có ACK/chunk/progress cho COPY nội bộ. Trên cùng socket, request tiếp theo chờ COPY kết thúc; socket khác vẫn được phục vụ. Bỏ kết nối giữa chừng dọn job/temp/lock.
+
+Audit lưu user/action/resource/result và thời gian từ SQLite. Thất bại ghi audit được báo stderr, không thay đổi kết quả nghiệp vụ đã commit. Chưa có handler transfer của Hoàng; test COPY dùng blob fixture thật.
 
 ## Contract những ngày tiếp theo — chưa implement
 

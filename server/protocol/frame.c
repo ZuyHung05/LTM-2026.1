@@ -2,12 +2,15 @@
 #include <arpa/inet.h>
 #include <string.h>
 
-/*
- * Chức năng: tạo header TLP gồm 1 byte type và 4 byte payload length.
+/**
+ * @brief tạo header TLP gồm 1 byte type và 4 byte payload length.
  * Đầu vào: out có ít nhất HEADER_SIZE byte; type/len đã được caller kiểm tra.
  * Đầu ra: không trả giá trị; ghi đúng 5 byte vào out.
  * Dùng htonl và memcpy vì thứ tự byte trên mạng cố định là big-endian,
  * còn C struct có thể có padding nên không dùng để gửi trực tiếp.
+ * @param[in] out vùng ghi kết quả do caller cấp.
+ * @param[in] type loại frame TLP.
+ * @param[in] len số byte hợp lệ trong buffer.
  */
 void frame_header(uint8_t out[5], uint8_t type, uint32_t len) {
     /* Bước 1: đổi length từ byte order của máy sang byte order mạng. */
@@ -18,16 +21,20 @@ void frame_header(uint8_t out[5], uint8_t type, uint32_t len) {
     memcpy(out + 1, &wire_length, 4);
 }
 
-/*
- * Chức năng: xem frame đầu tiên trong buffer nhận mà không xóa dữ liệu.
+/**
+ * @brief xem frame đầu tiên trong buffer nhận mà không xóa dữ liệu.
  * Đầu vào: buf chứa len byte đã nhận; out/consumed là con trỏ hợp lệ.
  * Đầu ra: FRAME_INCOMPLETE nếu chưa đủ header hoặc payload;
  * FRAME_INVALID nếu type/length sai; FRAME_READY nếu đủ frame.
  * Chỉ khi READY mới ghi out và số byte đã đọc vào consumed.
  * out->payload chỉ mượn vùng buf, không free và không dùng sau khi buf đổi.
+ * @param[in] buf buffer chứa byte nhận được.
+ * @param[in] len số byte hợp lệ trong buffer.
+ * @param[out] out vùng ghi kết quả do caller cấp.
+ * @param[out] consumed nơi nhận số byte của frame đã hoàn tất.
+ * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
  */
-FrameParseResult frame_peek(const uint8_t *buf, size_t len,
-                            Frame *out, size_t *consumed) {
+FrameParseResult frame_peek(const uint8_t *buf, size_t len, Frame *out, size_t *consumed) {
     *consumed = 0;
 
     /* Bước 1: TCP có thể mới giao một phần header, cần giữ lại để chờ thêm. */

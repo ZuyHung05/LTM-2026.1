@@ -1,15 +1,17 @@
 #ifndef CLIENT_H
 #define CLIENT_H
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 #define MAX_CLIENTS 30
 #define BUFFER_CAP 131072u
 typedef struct Client {
     int fd, authenticated;
-    int64_t user_id, cwd_id;
+    int64_t user_id, cwd_id, root_id;
     uint8_t recv_buf[BUFFER_CAP], send_buf[BUFFER_CAP];
     size_t recv_len, send_len, send_offset;
     struct Transfer *transfer;
+    struct CopyJob *copy_job;
+    int64_t copy_source_id;
 } Client;
 extern Client clients[MAX_CLIENTS];
 /* Khởi tạo tất cả slot trống; không có đầu vào/đầu ra. */
