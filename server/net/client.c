@@ -2,6 +2,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
+#include "../resources/locks.h"
 
 Client clients[MAX_CLIENTS];
 
@@ -42,6 +43,7 @@ int client_add(int fd) {
  * Khi transfer được tích hợp, caller phải dọn FILE/temp/lock trước hàm này.
  */
 void client_remove(int index) {
+    lock_release_client(index);
     if (clients[index].fd >= 0) {
         fprintf(stderr, "Disconnected slot=%d fd=%d\n",
                 index, clients[index].fd);

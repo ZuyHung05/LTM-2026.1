@@ -23,8 +23,13 @@ static void stop_loop(int sig) { (void)sig; stopped=1; }
  * Không nhận ownership và không tự close khi lỗi.
  */
 int set_nonblocking(int fd) {
-    int flags=fcntl(fd,F_GETFL,0);
-    return flags<0 ? -1 : fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags < 0) {
+        return -1;
+    }
+
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 /*
  * Chức năng: lấy các frame đầy đủ từ recv buffer, dispatch và giữ phần dư.
@@ -35,7 +40,9 @@ int set_nonblocking(int fd) {
  */
 static int dispatch_buffer(Client *c) {
     for(int i=0;i<16 && stream_capacity(c)>=HEADER_SIZE+CONTROL_MAX;++i) {
-        Frame f; size_t consumed;
+        Frame f;
+        size_t consumed;
+        //nhận dữ liệu đang có trong buffer và kiểm tra xem có đủ một bản tin TLP hoàn chỉnh hay chưa.
         FrameParseResult result=frame_peek(c->recv_buf,c->recv_len,&f,&consumed);
         if(result==FRAME_INVALID) return -1;
         if(result==FRAME_INCOMPLETE) break;
@@ -54,22 +61,39 @@ static int dispatch_buffer(Client *c) {
  * File transfer/DB chưa tích hợp. Socket non-blocking không tự làm disk I/O non-blocking.
  */
 int run_server_loop(int listener) {
-    /* Bước 1: signal chỉ đặt cờ; bỏ SIGPIPE để send lỗi trả errno thay vì giết process. */
-    struct sigaction sa; memset(&sa,0,sizeof(sa)); sa.sa_handler=stop_loop;
-    sigemptyset(&sa.sa_mask); sigaction(SIGINT,&sa,NULL); sigaction(SIGTERM,&sa,NULL);
-    signal(SIGPIPE,SIG_IGN); stopped=0;
+    /* Bước 1: signal chỉ đặt cờ; bỏ SIGPIPE để send lỗi trả errno thay vì giết process.
+    chỉ chạy một lần khi server khởi động */
+    struct sigaction sa;
+    memset(&sa,0,sizeof(sa));
+    sa.sa_handler=stop_loop;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT,&sa,NULL);
+    sigaction(SIGTERM,&sa,NULL);
+    signal(SIGPIPE,SIG_IGN); //server có 30 client đang hoạt động. Một client đột ngột đóng kết nối trong lúc server đang gửi response.
+    stopped=0;
     int status=0;
+
     while(!stopped) {
         /* Bước 2: dựng lại fd_set mỗi vòng vì select sửa chúng thành tập fd sẵn sàng. */
-        fd_set reads,writes; FD_ZERO(&reads); FD_ZERO(&writes);
-        FD_SET(listener,&reads); int maxfd=listener, pending=0;
+        fd_set reads,writes;
+        FD_ZERO(&reads);
+        FD_ZERO(&writes);
+        FD_SET(listener,&reads);
+        int maxfd=listener, pending=0;
+
         /* Xử lý buffer trước select: không chờ packet mới cho frame đã đủ. */
         for(int i=0;i<MAX_CLIENTS;++i) {
-            Client *c=&clients[i]; if(c->fd<0) continue;
-            if(dispatch_buffer(c)<0) { client_remove(i); continue; }
+            Client *c=&clients[i];
+            if(c->fd<0) continue;
+
+            if(dispatch_buffer(c)<0) {
+                client_remove(i);
+                continue;
+            }
             /* Backpressure: queue chưa có chỗ trả lời thì không nhận thêm request. */
             if(stream_capacity(c)>=HEADER_SIZE+CONTROL_MAX) {
-                Frame f; size_t n;
+                Frame f;
+                size_t n;
                 if(frame_peek(c->recv_buf,c->recv_len,&f,&n)!=FRAME_INCOMPLETE) pending=1;
                 if(c->recv_len<BUFFER_CAP) FD_SET(c->fd,&reads);
             }
