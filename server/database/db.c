@@ -2,42 +2,49 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static sqlite3 *connection;
+/*
+ * Biến lưu kết nối SQLite dùng chung cho toàn bộ server.
+ * Vì server chạy trong 1 thread duy nhất (event loop select), chỉ cần mở 1 kết nối
+ * lúc khởi động rồi các module khác (auth, resource, audit...) dùng chung kết nối này.
+ */
+static sqlite3 *connection = NULL;
 
 /**
- * @brief đọc file schema nhỏ vào một chuỗi có byte NUL kết thúc.
- * Đầu vào: path thuộc caller, trỏ đến file SQL cần đọc.
- * Đầu ra: con trỏ thuộc caller và phải free; NULL khi mở/đọc/cấp phát lỗi.
- * Hàm luôn đóng FILE trước khi trả, không sửa file SQL.
- * @param[in] path đường dẫn thuộc caller.
- * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
+ * @brief Đọc toàn bộ nội dung file schema.sql vào một chuỗi C kết thúc bằng '\0'.
+ *
+ * [Caller]: Hàm db_open() bên dưới gọi khi phát hiện file DB mới chưa có bảng nào.
+ *           Sau khi chạy xong các câu CREATE TABLE, db_open() sẽ gọi free() để giải phóng chuỗi này.
+ *
+ * @param[in] path Đường dẫn tới file schema.sql.
+ * @return Con trỏ chuỗi chứa nội dung SQL (caller phải free), hoặc NULL nếu đọc lỗi.
  */
 static char *read_schema(const char *path) {
+    /* Bước 1: Mở file schema.sql ở chế độ đọc nhị phân ("rb") để đo đúng kích thước byte. */
     FILE *file = fopen(path, "rb");
     if (file == NULL) {
         return NULL;
     }
 
-    /* Schema giới hạn 1 MiB để tránh cấp phát tùy ý khi chọn nhầm file. */
-    if (fseek(file, 0, SEEK_END) != 0) {
-        fclose(file);
-        return NULL;
-    }
+    /* Bước 2: Đưa con trỏ file xuống cuối để lấy tổng số byte (ftell), rồi quay về đầu file. */
+    fseek(file, 0, SEEK_END);
     long size = ftell(file);
-    if (size < 0 || size > 1024 * 1024 || fseek(file, 0, SEEK_SET) != 0) {
+    fseek(file, 0, SEEK_SET);
+    if (size < 0) {
         fclose(file);
         return NULL;
     }
 
+    /* Bước 3: Cấp phát vùng nhớ vừa đủ nội dung file + 1 byte cuối cho ký tự kết thúc '\0'. */
     char *sql = malloc((size_t)size + 1);
     if (sql == NULL) {
         fclose(file);
         return NULL;
     }
+
+    /* Bước 4: Đọc toàn bộ file vào mảng `sql`, đóng file ngay rồi thêm '\0' ở cuối chuỗi. */
     size_t bytes_read = fread(sql, 1, (size_t)size, file);
-    int read_failed = ferror(file);
     fclose(file);
-    if (read_failed || bytes_read != (size_t)size) {
+    if (bytes_read != (size_t)size) {
         free(sql);
         return NULL;
     }
@@ -46,117 +53,110 @@ static char *read_schema(const char *path) {
 }
 
 /**
- * @brief mở DB và tạo schema phiên bản 1 nếu DB hoàn toàn rỗng.
- * Đầu vào: path của DB và schema_path của file SQL, đều thuộc caller.
- * Đầu ra: 0 thành công, -1 khi mở/kiểm tra/tạo schema lỗi.
- * Thành công module giữ một connection đến db_close; lỗi tự đóng connection.
- * @param[in] path đường dẫn thuộc caller.
- * @param[in] schema_path đường dẫn schema SQL.
- * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
+ * @brief Kiểm tra xem trong file DB đã có sẵn bảng `users` hay chưa.
+ *
+ * [Caller]: Hàm db_open() gọi để phân biệt 2 trường hợp:
+ *           - Đã có bảng (trả về 1): server đang khởi động lại trên DB cũ -> giữ nguyên dữ liệu.
+ *           - Chưa có bảng (trả về 0): file DB mới tinh -> cần chạy schema.sql để tạo các bảng.
+ *
+ * @return 1 nếu đã có bảng `users`, 0 nếu chưa có, -1 nếu truy vấn lỗi.
  */
-int db_open(const char *path, const char *schema_path) {
-    if (connection != NULL) {
+static int db_has_users_table(void) {
+    /* sqlite_master là bảng hệ thống của SQLite lưu danh sách mọi bảng hiện có trong DB. */
+    const char *sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'";
+    sqlite3_stmt *stmt = NULL;
+
+    /* Biên dịch câu SQL thành statement (`-1` nghĩa là tự tính độ dài chuỗi sql). */
+    if (sqlite3_prepare_v2(connection, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
-    if (sqlite3_open(path, &connection) != SQLITE_OK) {
-        goto fail;
-    }
-    sqlite3_busy_timeout(connection, 100);
-    if (sqlite3_exec(connection, "PRAGMA foreign_keys=ON", NULL, NULL, NULL) != SQLITE_OK) {
-        goto fail;
-    }
 
-    /* DB cũ phải đúng version; không tự áp schema lên cấu trúc chưa biết. */
-    sqlite3_stmt *statement = NULL;
-    if (sqlite3_prepare_v2(connection, "PRAGMA user_version", -1, &statement, NULL) != SQLITE_OK) {
-        goto fail;
-    }
-    int step = sqlite3_step(statement);
-    int version = -1;
+    /* Chạy truy vấn: SQLITE_ROW = tìm thấy bảng; SQLITE_DONE = không có dòng nào (DB rỗng). */
+    int step = sqlite3_step(stmt);
+    sqlite3_finalize(stmt); /* Luôn giải phóng statement sau khi dùng xong. */
+
     if (step == SQLITE_ROW) {
-        version = sqlite3_column_int(statement, 0);
+        return 1;
     }
-    sqlite3_finalize(statement);
-    statement = NULL;
-
-    if (version == 1) {
-        const char *check_tables = "SELECT count(*) FROM sqlite_master "
-                                   "WHERE type='table' AND name IN "
-                                   "('users','resources','acl','audit_logs')";
-        if (sqlite3_prepare_v2(connection, check_tables, -1, &statement, NULL) != SQLITE_OK) {
-            goto fail;
-        }
-        step = sqlite3_step(statement);
-        int valid = step == SQLITE_ROW && sqlite3_column_int(statement, 0) == 4;
-        sqlite3_finalize(statement);
-        if (!valid) {
-            goto fail;
-        }
+    if (step == SQLITE_DONE) {
         return 0;
-    }
-    if (version != 0) {
-        goto fail;
-    }
-
-    /* Version 0 chỉ được khởi tạo khi DB chưa có bảng ứng dụng. */
-    const char *count_tables = "SELECT count(*) FROM sqlite_master "
-                               "WHERE type='table' AND name NOT LIKE 'sqlite_%'";
-    if (sqlite3_prepare_v2(connection, count_tables, -1, &statement, NULL) != SQLITE_OK) {
-        goto fail;
-    }
-    step = sqlite3_step(statement);
-    int empty = step == SQLITE_ROW && sqlite3_column_int(statement, 0) == 0;
-    sqlite3_finalize(statement);
-    if (!empty) {
-        goto fail;
-    }
-
-    char *schema = read_schema(schema_path);
-    if (schema == NULL) {
-        goto fail;
-    }
-    int success = sqlite3_exec(connection, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
-    if (success) {
-        success = sqlite3_exec(connection, schema, NULL, NULL, NULL) == SQLITE_OK;
-    }
-    if (success) {
-        success = sqlite3_exec(connection, "PRAGMA user_version=1", NULL, NULL, NULL) == SQLITE_OK;
-    }
-    if (success) {
-        success = sqlite3_exec(connection, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
-    }
-    if (!success) {
-        sqlite3_exec(connection, "ROLLBACK", NULL, NULL, NULL);
-    }
-    free(schema);
-    if (success) {
-        return 0;
-    }
-
-fail:
-    if (connection != NULL) {
-        fprintf(stderr, "SQLite init failed: %s\n", sqlite3_errmsg(connection));
-        sqlite3_close(connection);
-        connection = NULL;
     }
     return -1;
 }
 
 /**
- * @brief cho auth module mượn connection đang mở.
- * Đầu vào: không có; chỉ gọi sau db_open thành công.
- * Đầu ra: con trỏ mượn, không được sqlite3_close ở caller.
- * @return Giá trị và các trường hợp lỗi được nêu trong mô tả ở trên.
+ * @brief Mở file SQLite khi server khởi động; nếu là DB mới thì chạy schema.sql để tạo bảng.
+ *
+ * [Caller]: Hàm main() trong server/main.c gọi 1 lần duy nhất trước khi vào vòng lặp select().
+ *           Nếu hàm trả về -1, main() sẽ đóng socket lắng nghe và dừng server luôn.
+ *
+ * @param[in] path        Đường dẫn file database (ví dụ "file_server.db" hoặc ":memory:").
+ * @param[in] schema_path Đường dẫn tới file schema.sql.
+ * @return 0 nếu mở/khởi tạo DB thành công, -1 nếu có lỗi.
+ */
+int db_open(const char *path, const char *schema_path) {
+    /* Bước 1: Mở file DB. Nếu file chưa tồn tại trên đĩa, SQLite sẽ tự tạo file mới rỗng. */
+    if (sqlite3_open(path, &connection) != SQLITE_OK) {
+        fprintf(stderr, "Khong mo duoc SQLite: %s\n", sqlite3_errmsg(connection));
+        db_close();
+        return -1;
+    }
+
+    /* Bước 2: Bật kiểm tra khóa ngoại (SQLite mặc định TẮT tính năng này mỗi lần mở kết nối mới). */
+    if (sqlite3_exec(connection, "PRAGMA foreign_keys = ON", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "Khong bat duoc foreign_keys: %s\n", sqlite3_errmsg(connection));
+        db_close();
+        return -1;
+    }
+
+    /* Bước 3: Kiểm tra bảng `users` đã tồn tại chưa. */
+    int exists = db_has_users_table();
+    if (exists < 0) {
+        db_close();
+        return -1;
+    }
+    if (exists == 1) {
+        /* DB đã được tạo ở lần chạy trước -> giữ nguyên toàn bộ tài khoản/dữ liệu cũ và dùng luôn. */
+        return 0;
+    }
+
+    /* Bước 4: DB mới chưa có bảng -> đọc file schema.sql rồi chạy 1 lần để tạo tất cả các bảng. */
+    char *schema = read_schema(schema_path);
+    if (schema == NULL) {
+        fprintf(stderr, "Khong doc duoc file schema: %s\n", schema_path);
+        db_close();
+        return -1;
+    }
+
+    /* sqlite3_exec() có thể chạy liên tiếp nhiều câu CREATE TABLE/INDEX có trong chuỗi `schema`. */
+    int rc = sqlite3_exec(connection, schema, NULL, NULL, NULL);
+    free(schema); /* Giải phóng chuỗi SQL ngay sau khi chạy xong. */
+
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "Tao bang tu schema.sql that bai: %s\n", sqlite3_errmsg(connection));
+        db_close();
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Trả về con trỏ kết nối SQLite đang mở.
+ *
+ * [Caller]: Các module auth.c, resource.c, acl.c, audit.c gọi hàm này mỗi khi cần truy vấn DB.
+ *           Caller chỉ MƯỢN con trỏ để dùng, KHÔNG được tự gọi sqlite3_close() lên con trỏ này.
  */
 sqlite3 *db_handle(void) { return connection; }
 
 /**
- * @brief đóng connection do module sở hữu sau khi các client đã dọn.
- * Đầu vào/đầu ra: không có; gọi lặp lại khi connection NULL cũng an toàn.
+ * @brief Đóng kết nối SQLite và đưa biến `connection` về NULL.
+ *
+ * [Caller]: Hàm main() gọi sau khi vòng lặp select() kết thúc (lúc tắt server),
+ *           hoặc db_open() tự gọi để dọn dẹp khi khởi tạo bị lỗi.
  */
 void db_close(void) {
     if (connection != NULL) {
         sqlite3_close(connection);
+        connection = NULL;
     }
-    connection = NULL;
 }
