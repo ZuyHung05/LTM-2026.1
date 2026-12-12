@@ -302,11 +302,10 @@ Result resource_delete(int64_t id) {
             return IO_ERROR;
         }
         sqlite3_bind_int64(chk, 1, id);
-        int has_child = (sqlite3_step(chk) == SQLITE_ROW);
+        int check_step = sqlite3_step(chk);
         sqlite3_finalize(chk);
-        if (has_child) {
-            return CONFLICT;
-        }
+        if (check_step == SQLITE_ROW) return CONFLICT;
+        if (check_step != SQLITE_DONE) return IO_ERROR;
     }
 
     /* Xóa dòng metadata trong bảng `resources`. */
