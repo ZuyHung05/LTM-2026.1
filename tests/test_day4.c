@@ -9,10 +9,13 @@
 #include "../server/utils/audit.h"
 #include <assert.h>
 #include <openssl/sha.h>
+#include <signal.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Tạo 1 file test có blob thật trên đĩa và dòng metadata trong SQLite. */
@@ -136,6 +139,36 @@ int main(void) {
     sqlite3_finalize(audit_copy);
     assert(copy_start(client, source, 1) == CONFLICT);
 
+    /* Ép ghi temp lỗi bằng RLIMIT_FSIZE; không được publish metadata đích. */
+    int64_t io_error_dir = 0;
+    assert(resource_mkdir(1, 1, "io-error", &io_error_dir) == RESULT_OK);
+    struct rlimit old_limit, small_limit;
+    assert(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    small_limit = old_limit;
+    small_limit.rlim_cur = 0;
+    void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(old_sig != SIG_ERR);
+    assert(setrlimit(RLIMIT_FSIZE, &small_limit) == 0);
+    assert(copy_start(client, source, io_error_dir) == RESULT_OK);
+    done = 0;
+    Result file_error = RESULT_OK;
+    int64_t ignored_copy = 0;
+    for (int step = 0; step < 8 && file_error == RESULT_OK && !done; ++step)
+        file_error = copy_step(client, &done, &ignored_copy);
+    assert(setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    assert(signal(SIGXFSZ, old_sig) != SIG_ERR);
+    assert(file_error == IO_ERROR && !done);
+    copy_cleanup(client);
+    sqlite3_stmt *no_copy = NULL;
+    assert(sqlite3_prepare_v2(db_handle(), "SELECT count(*) FROM resources WHERE parent_id=?",
+                              -1, &no_copy, NULL) == SQLITE_OK);
+    sqlite3_bind_int64(no_copy, 1, io_error_dir);
+    assert(sqlite3_step(no_copy) == SQLITE_ROW && sqlite3_column_int(no_copy, 0) == 0);
+    sqlite3_finalize(no_copy);
+    assert(resource_reserve_name(io_error_dir, "binary", 2) == RESULT_OK);
+    reservation_release(io_error_dir, "binary", 2);
+    assert(resource_delete(io_error_dir) == RESULT_OK);
+
     /* Ngắt slot giữa COPY phải nhả khóa/đặt chỗ, không publish file dở. */
     int64_t abort_dir = 0;
     assert(resource_mkdir(1, 1, "aborted", &abort_dir) == RESULT_OK);
@@ -197,6 +230,25 @@ int main(void) {
     assert(resource_reserve_name(1, "wrong-hash", 2) == RESULT_OK);
     reservation_release(1, "wrong-hash", 2);
     assert(resource_delete(wrong_id) == RESULT_OK);
+
+    /* Blob nguồn là thư mục: fopen/fread lỗi, COPY không tạo metadata đích. */
+    char read_key[65];
+    int64_t read_id = create_file(folder, "read-error", payload, sizeof(payload), read_key);
+    char read_path[128];
+    snprintf(read_path, sizeof(read_path), "storage/blobs/%s.bin", read_key);
+    assert(unlink(read_path) == 0);
+    assert(mkdir(read_path, 0700) == 0);
+    assert(copy_start(client, read_id, 1) == RESULT_OK);
+    done = 0;
+    Result read_error = RESULT_OK;
+    for (int step = 0; step < 8 && read_error == RESULT_OK && !done; ++step)
+        read_error = copy_step(client, &done, &ignored_id);
+    assert((read_error == IO_ERROR || read_error == INTEGRITY_ERROR) && !done);
+    copy_cleanup(client);
+    assert(resource_reserve_name(1, "read-error", 2) == RESULT_OK);
+    reservation_release(1, "read-error", 2);
+    assert(rmdir(read_path) == 0);
+    assert(resource_delete(read_id) == RESULT_OK);
 
     /* 3. DELETE file/thư mục rỗng, chặn xóa root & thư mục còn con, kiểm tra audit_log. */
     assert(resource_delete(copy_id) == RESULT_OK);

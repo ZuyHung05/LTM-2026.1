@@ -23,6 +23,6 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 - [x] REGISTER atomic user/root cả khi lỗi, BEGIN/COMMIT failure không trả profile thành công.
 - [x] DB init giữ nguyên dữ liệu cũ, bật foreign_keys có kiểm lỗi; vẫn chỉ kiểm bảng users.
 - [x] Query fail không thành CONFLICT/empty/permission granted một cách sai lệch.
-- [ ] COPY không publish blob thiếu/hỏng do lỗi close/read/write; DELETE giữ chính sách sau commit của spec.
-- [ ] Socket khởi động lỗi nonblocking/FD vượt giới hạn bị từ chối rõ; không biến server thành blocking.
+- [x] COPY không publish blob thiếu/hỏng do lỗi close/read/write; DELETE giữ chính sách sau commit của spec.
+- [x] Socket khởi động lỗi nonblocking/FD vượt giới hạn bị từ chối rõ; không biến server thành blocking.
 - [x] Build Linux C11/Wall/Wextra sạch, không thêm cơ chế ngoài AGENTS.

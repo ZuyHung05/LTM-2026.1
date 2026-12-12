@@ -1,5 +1,6 @@
 import json
 import hashlib
+import os
 import pathlib
 import signal
 import socket
@@ -14,6 +15,33 @@ from contextlib import closing
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PING = b'{"cmd":"PING","args":{}}'
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'FD_SETSIZE startup case dùng Linux')
+class StartupTest(unittest.TestCase):
+    """Ép listener nhận fd ngoài giới hạn select trên Linux."""
+    def test_listener_rejects_fd_outside_fd_set(self):
+        """Giữ nhiều fd hợp lệ; server phải thoát rõ trước bind/listen."""
+        import resource
+        old_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if old_limit[1] < 2048:
+            self.skipTest('RLIMIT_NOFILE hard limit quá thấp')
+        if old_limit[0] < 2048:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, old_limit[1]))
+        held = []
+        try:
+            for _ in range(1030):
+                held.append(os.open(os.devnull, os.O_RDONLY))
+            with tempfile.TemporaryDirectory() as temp:
+                result = subprocess.run([str(ROOT/'server/file_server'), '1234',
+                                         str(pathlib.Path(temp)/'metadata.db')],
+                                        cwd=temp, pass_fds=held, capture_output=True,
+                                        timeout=5, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b'listener fd exceeds FD_SETSIZE', result.stderr)
+        finally:
+            for fd in held:
+                os.close(fd)
+            resource.setrlimit(resource.RLIMIT_NOFILE, old_limit)
 
 def frame(payload=PING, kind=1):
     """Nhận payload/type; trả frame TLP dạng bytes."""

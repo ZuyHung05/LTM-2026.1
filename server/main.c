@@ -41,8 +41,12 @@ int main(int argc, char **argv) {
     }
 
     int opt = 1;
-    if (listen_fd >= FD_SETSIZE ||
-        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0 ||
+    if (listen_fd >= FD_SETSIZE) {
+        fprintf(stderr, "listener fd exceeds FD_SETSIZE\n");
+        close(listen_fd);
+        return 1;
+    }
+    if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0 ||
         set_nonblocking(listen_fd) < 0) {
         perror("listener setup");
         close(listen_fd);
