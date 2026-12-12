@@ -24,5 +24,5 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 - [x] README đủ build/run/test server và cách chọn stub/real, không path máy tác giả.
 - [x] protocol phản ánh code cuối, response/error/state và thay đổi API được ghi; mô tả trash/user_version cũ được sửa.
 - [x] Test report có SHA/OS/lệnh/log/status T01–T14, dẫn kết quả 12 hoặc ghi thiếu.
-- [ ] Clean clone build/test Linux đạt; file cần phát hành thực sự tracked (docs đang ignore phải thêm có chủ đích).
+- [x] Clean clone build/test Linux đạt; file cần phát hành thực sự tracked (docs đang ignore phải thêm có chủ đích).
 - [ ] Sơ đồ và kịch bản vấn đáp giải thích được partial IO, quyền, transaction và copy chunk; rehearsal đầy đủ chỉ pass khi 12 đã đạt.

@@ -22,6 +22,6 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 
 - [ ] Không P0 đã biết còn mở, tất cả thay đổi cuối có retest tương ứng.
 - [ ] Checksum/size và evidence transfer thật đủ, không dùng stub để đóng acceptance sản phẩm.
-- [ ] Checklist req phân công rõ PASS/FAIL/NOT RUN, phần chưa đạt ghi trung thực và không tuyên bố release hoàn tất.
-- [ ] Gói có source/header/schema/tests/docs, không chứa DB/storage/test 30 GB/password local.
+- [x] Checklist req phân công rõ PASS/FAIL/NOT RUN, phần chưa đạt ghi trung thực và không tuyên bố release hoàn tất.
+- [x] Gói có source/header/schema/tests/docs, không chứa DB/storage/test 30 GB/password local.
 - [ ] SHA release khớp report, lệnh build/test tái lập được; quyết định tag/release chỉ sau các blocking edges và gate đạt.

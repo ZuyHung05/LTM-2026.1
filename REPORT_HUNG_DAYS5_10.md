@@ -1,6 +1,6 @@
 # Báo cáo tiến độ phần Hưng ngày 5–10
 
-Trạng thái: **core Hưng đã build/test trên Linux; nghiệm thu chung chưa đủ gate Hoàng/30 GB**. Nhánh `feat/hung-days-5-to-10`; baseline `main` tại `010157f`. `AGENTS.md` đã có thay đổi trước lúc triển khai và được giữ nguyên.
+Trạng thái: **core Hưng đã build/test trên Linux; nghiệm thu chung chưa đủ gate Hoàng/30 GB**. Nhánh `feat/hung-days-5-to-10`; baseline `main` tại `010157f`, commit kiểm clone sạch `07a7971e278e9924905b476b559ffce4abda2bd0`. Quy tắc `AGENTS.md` do người dùng cập nhật trước lúc triển khai đã được giữ nguyên trong commit.
 
 ## Đã làm
 
@@ -25,7 +25,8 @@ Trạng thái: **core Hưng đã build/test trên Linux; nghiệm thu chung chư
 ## Kiểm chứng hiện tại
 
 - Trên macOS/Darwin, `make -C server clean && make -C server test` pass; sau khi cài `pkgconf` và `cjson` bằng Homebrew: `make -C server test` pass, gồm `test_frame`, `test_stream`, `test_day3`, `test_auth_errors`, `test_tree`, `test_storage`, `test_day4` và 15 Python unit/TCP integration tests. Build dùng `-std=c11 -Wall -Wextra`, không có warning trong lần chạy cuối. Log: `/tmp/it4062-test.log` trên máy hiện tại.
-- Trên VM Lima Ubuntu 26.10 ARM64, kernel 7.3, GCC 15.3, bản source working tree cùng baseline SHA `010157f`: cài đúng dependency README; `make -C server clean && make -C server test` pass 7 binary C và 15 test Python/TCP, không có compiler warning hay Python ResourceWarning sau khi đóng kết nối fixture. Log `/tmp/it4062-linux-test.log` trong VM. Đây là bản sao working tree để test, chưa phải clean clone của một commit phát hành.
+- Trên VM Lima Ubuntu 26.10 ARM64, kernel 7.3, GCC 15.3, bản sao working tree trước commit (baseline `010157f` và diff đang triển khai): cài đúng dependency README; `make -C server clean && make -C server test` pass 7 binary C và 15 test Python/TCP, không có compiler warning hay Python ResourceWarning sau khi đóng kết nối fixture. Log `/tmp/it4062-linux-test.log` trong VM.
+- Clone sạch commit `07a7971` vào `/home/duyhung.guest/it4062-clone` trong cùng Ubuntu VM (`git status --porcelain` rỗng trước build): `make -C server clean && make -C server test` pass 7 binary C và 15 test Python/TCP, không warning. Log `/tmp/it4062-clone-test.log` trong VM. Đây là commit nhánh tính năng để kiểm khả năng tái lập, chưa phải tag/release.
 - Cùng VM: build `-fsanitize=address,undefined -fno-omit-frame-pointer`, chạy cả 7 binary C với `ASAN_OPTIONS=detect_leaks=1`; build server sanitizer và chạy 15 test Python/TCP với `ASAN_OPTIONS=detect_leaks=0`: tất cả pass. Log cuối `/tmp/it4062-asan.log` trong VM. Lượt đầu test C trước đó chạy sai cwd và thất bại do đường dẫn schema tương đối; chạy lại từ thư mục `server/` pass.
 - Test TCP mới chứng minh cây có node khác owner bị từ chối, SQL trigger lỗi giữa quá trình xóa làm rollback toàn cây, lần thử sau xóa đủ blob và reset cwd. Test C mới kiểm snapshot quá 1024 node và lỗi tra cứu lock không bị coi là rảnh.
 - Bổ sung trigger khóa ngoại deferred ép COMMIT thất bại ở REGISTER/DELETE: cả user/root hoặc cây metadata rollback, blob gốc không bị unlink. Test C `test_auth_errors` ép BEGIN thất bại. DELETE cây có một blob unlink lỗi vẫn dọn blob khác, báo metadata đã xóa, reset cwd; ACL trên node bị xóa cascade khỏi DB.
@@ -50,12 +51,12 @@ Trạng thái: **core Hưng đã build/test trên Linux; nghiệm thu chung chư
 | T06 | NOT RUN | Stub không có transfer state/part để ngắt giữa upload/download |
 | T07 | NOT RUN | Chưa có manifest/folder transfer/2 worker; COPY cây nội bộ đã test riêng |
 | T08 | PASS core trên Linux | CRUD, root/cycle/trùng, COPY blob/key độc lập, DELETE recursive |
-| T09 | PARTIAL | Core BUSY/CONFLICT và cleanup sau EOF đã test; transfer thật chưa có |
-| T10 | PARTIAL | A/B/C fixture SQL kiểm direct ID/search/view/revoke; lệnh GRANT/REVOKE thật chưa có |
+| T09 | NOT RUN | Core BUSY/CONFLICT và cleanup sau EOF đã test bằng fixture; transfer thật chưa có |
+| T10 | NOT RUN | A/B/C fixture SQL kiểm direct ID/search/view/revoke; lệnh GRANT/REVOKE thật chưa có |
 | T11 | PASS core trên Linux | SEARCH paging, `%`/`_` literal, logical path, ACL filter |
-| T12 | PARTIAL | Auth/CRUD/search/COPY/audit lỗi đã test; transfer/ACL command audit chưa có |
+| T12 | NOT RUN | Auth/CRUD/search/COPY/audit lỗi đã test; transfer/ACL command audit chưa có |
 | T13 | NOT RUN | Chưa có GUI/bridge thật của Hoàng |
-| T14 | PARTIAL | Linux working tree build/test và sanitizer pass; clean clone commit phát hành chưa có |
+| T14 | PASS | Clone sạch commit nhánh tính năng trên Linux build/test không warning; sanitizer core pass. Chưa tag/release vì gate chung còn mở |
 
 Sơ đồ core và kịch bản vấn đáp có trong `docs/hung-demo.md`. Không có case transfer nào được tính pass bằng stub.
 
@@ -64,4 +65,4 @@ Sơ đồ core và kịch bản vấn đáp có trong `docs/hung-demo.md`. Khôn
 - Feature freeze core: **không có P0 core đã biết còn mở** sau lượt Linux và sanitizer. Lỗi tìm thấy trong lượt test cuối là `ResourceWarning` của fixture SQLite Python 3.14; đã sửa bằng `closing(...)` và retest toàn suite Linux pass sạch. Một lượt sanitizer đầu chạy sai cwd nên không tìm được schema; chạy lại từ `server/` pass. Đây là lỗi harness/lệnh chạy, không phải lỗi server.
 - Core ticket 01–11 đã triển khai và chạy toàn suite Linux/sanitizer. Còn các AC chưa có case riêng như file >2 GiB, một số lỗi file vật lý và lỗi COMMIT có chủ đích; không đánh dấu pass các AC đó.
 - Ticket 08–09 còn real sub-gate quản lý ACL và transfer của Hoàng; ticket 12 cần H-ACL, H-TRANSFER, H-FOLDER, H-WEB trước khi chạy T04–T07/T13/30 GB. Owner của các module còn thiếu là Hoàng; Hưng chạy lại integration/core và đo 30 GB sau khi source thật được bàn giao. VM hiện có 36 GiB trống, không đủ chứa source và bản tải 30 GB đồng thời; T05 cần thêm disk thật trước khi chạy.
-- Ticket 13–14 còn clean clone từ commit phát hành, diễn tập hai người và release gate. Không tag/release khi các blocking edge trên chưa đạt.
+- Ticket 13–14 đã có clone sạch commit nhánh tính năng trên Linux; còn diễn tập hai người và release gate. Không tag/release khi các blocking edge trên chưa đạt. Bảng T01–T14 dùng trạng thái PASS/FAIL/NOT RUN cho case đầy đủ; hiện không có FAIL đã biết, các case real integration chưa chạy được ghi NOT RUN.
