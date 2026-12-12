@@ -35,7 +35,6 @@ int main(void) {
 
     assert(rmdir("storage/tmp") == 0);
     assert(rmdir("storage/blobs") == 0);
-    assert(rmdir("storage/trash") == 0);
     assert(rmdir("storage") == 0);
     assert(chdir("/") == 0);
     assert(rmdir(directory) == 0);

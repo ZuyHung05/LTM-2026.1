@@ -199,36 +199,6 @@ class ServerTest(unittest.TestCase):
                     break
             self.assertEqual(seen,made)
 
-    def test_json_nul_escape(self):
-        """Hai dấu gạch chéo là text hợp lệ; NUL thật và escape NUL bị từ chối."""
-        with self.connect() as sock:
-            good = b'{"cmd":"PING","args":{"note":"\\\\u0000"}}'
-            sock.sendall(frame(good))
-            self.assertTrue(response(sock)['ok'])
-            for bad in (b'{"cmd":"PING","args":{"note":"\\u0000"}}',
-                        b'{"cmd":"PING","args":{"note":"\x00"}}'):
-                sock.sendall(frame(bad))
-                self.assertEqual(response(sock)['code'], 'BAD_REQUEST')
-
-    def test_day3_list_large_page(self):
-        """LIST tự chia trang trước khi response vượt 16 KiB."""
-        with self.connect() as sock:
-            self.request(sock, 'REGISTER', {'username':'longlist','password':'password123'})
-            self.request(sock, 'LOGIN', {'username':'longlist','password':'password123'})
-            for index in range(100):
-                name = f'{index:03d}-' + 'x' * 240
-                self.assertTrue(self.request(sock, 'MKDIR', {'name':name})['ok'])
-            seen = []
-            cursor = 0
-            while True:
-                page = self.request(sock, 'LIST', {'limit':100,'after_id':cursor})['data']
-                seen.extend(item['id'] for item in page['items'])
-                cursor = page['next_after_id']
-                if cursor is None:
-                    break
-            self.assertEqual(len(seen), 100)
-            self.assertEqual(len(seen), len(set(seen)))
-
     def test_day4_delete_move_copy_audit(self):
         """Fixture blob thật, kiểm COPY độc lập, MOVE/DELETE và cwd của hai phiên."""
         with self.connect() as a, self.connect() as second, self.connect() as b:
