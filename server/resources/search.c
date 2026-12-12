@@ -1,0 +1,77 @@
+#include "search.h"
+#include "../database/db.h"
+#include <sqlite3.h>
+#include <string.h>
+
+/* Biến %, _, và backslash trong tên thành ký tự thường của LIKE. */
+static Result like_pattern(const char *query, char out[514]) {
+    size_t n = strlen(query);
+    if (n < 1 || n > 255) return BAD_REQUEST;
+    size_t pos = 0;
+    out[pos++] = '%';
+    for (size_t i = 0; i < n; ++i) {
+        if (query[i] == '%' || query[i] == '_' || query[i] == '\\') out[pos++] = '\\';
+        out[pos++] = query[i];
+    }
+    out[pos++] = '%';
+    out[pos] = '\0';
+    return RESULT_OK;
+}
+
+/* Lấy một trang candidate; cursor là ID cuối đã xét, kể cả mục không có quyền. */
+Result resource_search(SearchMode mode, int64_t user_id, const char *query,
+                       int64_t after_id, int limit, SearchVisit visit, void *context,
+                       int64_t *next_after_id) {
+    if (next_after_id == NULL || visit == NULL || limit < 1 || limit > 50 || after_id < 0)
+        return BAD_REQUEST;
+    *next_after_id = 0;
+
+    const char *sql_name = "SELECT id FROM resources WHERE parent_id IS NOT NULL "
+                           "AND name LIKE ? ESCAPE '\\' AND id>? ORDER BY id LIMIT ?";
+    const char *sql_shared = "SELECT r.id FROM resources r JOIN acl a ON a.resource_id=r.id "
+                             "WHERE r.parent_id IS NOT NULL AND r.visibility='SHARED' "
+                             "AND r.owner_id<>? AND a.user_id=? AND r.id>? "
+                             "ORDER BY r.id LIMIT ?";
+    const char *sql_public = "SELECT id FROM resources WHERE parent_id IS NOT NULL "
+                             "AND visibility='PUBLIC' AND id>? ORDER BY id LIMIT ?";
+    const char *sql = sql_name;
+    if (mode == SEARCH_SHARED) sql = sql_shared;
+    if (mode == SEARCH_PUBLIC) sql = sql_public;
+    if (mode != SEARCH_NAME && mode != SEARCH_SHARED && mode != SEARCH_PUBLIC) return BAD_REQUEST;
+
+    char pattern[514];
+    if (mode == SEARCH_NAME) {
+        Result r = like_pattern(query, pattern);
+        if (r != RESULT_OK) return r;
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) return IO_ERROR;
+    int col = 1;
+    if (mode == SEARCH_NAME) sqlite3_bind_text(stmt, col++, pattern, -1, SQLITE_TRANSIENT);
+    if (mode == SEARCH_SHARED) {
+        sqlite3_bind_int64(stmt, col++, user_id);
+        sqlite3_bind_int64(stmt, col++, user_id);
+    }
+    sqlite3_bind_int64(stmt, col++, after_id);
+    sqlite3_bind_int(stmt, col, limit + 1);
+
+    Result r = RESULT_OK;
+    int count = 0;
+    int step;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (count == limit) break;
+        int64_t id = sqlite3_column_int64(stmt, 0);
+        Resource item;
+        r = resource_get(id, &item);
+        if (r != RESULT_OK) break;
+        r = visit(&item, context);
+        if (r != RESULT_OK) break;
+        *next_after_id = id;
+        count++;
+    }
+    if (r == RESULT_OK && step == SQLITE_DONE) *next_after_id = 0;
+    if (r == RESULT_OK && step != SQLITE_DONE && step != SQLITE_ROW) r = IO_ERROR;
+    sqlite3_finalize(stmt);
+    return r;
+}

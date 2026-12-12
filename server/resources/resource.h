@@ -2,6 +2,7 @@
 #define RESOURCE_H
 #include "../protocol/types.h"
 #include <stddef.h>
+#include "tree.h"
 
 typedef int (*ResourceVisit)(const Resource *resource, void *context);
 
@@ -19,6 +20,8 @@ Result resource_rename(int64_t id, const char *name);
 Result resource_is_descendant(int64_t node_id, int64_t root_id, int *inside);
 Result resource_move(int64_t id, int64_t destination_id);
 Result resource_delete(int64_t id);
+/* Xóa metadata cả cây trong transaction rồi xóa blob sau commit. */
+Result resource_delete_tree(const TreeSnapshot *tree);
 
 /* Contract cho Upload/Copy: đặt chỗ tên trước khi ghi và lưu metadata khi xong. */
 Result resource_reserve_name(int64_t parent_id, const char *name, int client_id);

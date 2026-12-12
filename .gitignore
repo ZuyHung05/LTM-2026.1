@@ -3,6 +3,10 @@ server/file_server
 server/test_frame
 server/test_stream
 server/test_day3
+server/test_auth_errors
+server/test_tree
+server/test_storage
+server/test_day4
 *.dSYM/
 __pycache__/
 *.db
@@ -10,3 +14,7 @@ __pycache__/
 storage/
 .venv/
 /docs/
+!/docs/
+/docs/*
+!/docs/protocol.md
+!/docs/hung-demo.md

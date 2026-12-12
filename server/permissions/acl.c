@@ -3,6 +3,9 @@
 #include "../resources/resource.h"
 #include <sqlite3.h>
 
+// TODO(Hoang): temporary stub
+/* ACL tối thiểu đang chạy thật; Hoàng thay phần quản lý quyền và kiểm lại cùng contract acl_can. */
+
 /* Đổi hành động sang bit quyền: PERM_R=4, PERM_W=2, PERM_X=1. */
 static int action_perm(Action action) {
     switch (action) {
@@ -49,10 +52,12 @@ static Result check_one(int64_t user, const Resource *res, int need) {
     sqlite3_bind_int64(stmt, 2, user);
 
     int have = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
+    int step = sqlite3_step(stmt);
+    if (step == SQLITE_ROW) {
         have = sqlite3_column_int(stmt, 0);
     }
     sqlite3_finalize(stmt);
+    if (step != SQLITE_ROW && step != SQLITE_DONE) return IO_ERROR;
     return ((have & need) == need) ? RESULT_OK : FORBIDDEN;
 }
 

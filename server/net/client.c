@@ -1,6 +1,7 @@
 #include "client.h"
 #include "../copy/copy.h"
 #include "../resources/locks.h"
+#include "../transfer/transfer.h"
 #include "../utils/audit.h"
 #include <stdio.h>
 #include <string.h>
@@ -33,10 +34,12 @@ int client_add(int fd) {
 /* Đóng socket, dọn copy_job + lock và xóa trắng session của slot `index`. */
 void client_remove(int index) {
     if (clients[index].copy_job != NULL) {
-        audit_log(clients[index].user_id, "COPY", clients[index].copy_source_id, "IO_ERROR",
-                  "DISCONNECTED");
+        if (audit_log(clients[index].user_id, "COPY", clients[index].copy_source_id, "IO_ERROR",
+                      "DISCONNECTED") != RESULT_OK)
+            fprintf(stderr, "Audit failed: action=COPY code=IO_ERROR\n");
         copy_cleanup(&clients[index]);
     }
+    transfer_cleanup(&clients[index]);
     lock_release_client(index);
 
     if (clients[index].fd >= 0) {

@@ -18,19 +18,23 @@ Trạng thái nghiệm thu: SQLite/auth và các test C độc lập đã qua tr
 
 ## Ngày 3 phần Hưng đã có trong source
 
-`LIST`, `CWD`, `MKDIR`, `RENAME` nhận REQUEST JSON và yêu cầu LOGIN. ID là số nguyên dương; `after_id` của LIST nhận 0. `parent_id` bỏ qua ở LIST/MKDIR nghĩa là `cwd_id` của socket. `LIST` mặc định 50 mục, tối đa 100, sắp xếp ID tăng dần; response `data.items` gồm `id,parent_id,owner_id,name,kind,visibility,size`, `next_after_id` là ID cuối đã xét hoặc `null` khi hết. Mục không được quyền xem bị lọc. `CWD {id}` trả `{cwd_id}`. `MKDIR {parent_id?,name}` trả `{id}`. `RENAME {id,name}` trả `{id,name}`; chỉ đổi metadata, root không đổi tên được.
+`LIST`, `CWD`, `MKDIR`, `RENAME` nhận REQUEST JSON và yêu cầu LOGIN. ID là số nguyên dương; `after_id` của LIST nhận 0. `parent_id` bỏ qua ở LIST/MKDIR nghĩa là `cwd_id` của socket. `LIST` mặc định/tối đa 50 mục, sắp xếp ID tăng dần; response `data.items` gồm `id,parent_id,owner_id,name,kind,visibility,size,permissions`, `next_after_id` là ID cuối đã xét hoặc `null` khi hết. Mục không được quyền xem bị lọc. `CWD {id}` trả `{cwd_id}`. `MKDIR {parent_id?,name}` trả `{id}`. `RENAME {id,name}` trả `{id,name}`; chỉ đổi metadata, root không đổi tên được.
+
+`SEARCH {query,limit?,after_id?}` tìm substring literal trong tên (các ký tự `%`, `_`, `\\` được escape); `LIST_SHARED {limit?,after_id?}` lấy mục được cấp quyền SHARED; `LIST_PUBLIC {limit?,after_id?}` lấy mục PUBLIC. Cả ba yêu cầu login, mặc định `limit=20`, tối đa 50. `data.items` trả `id,parent_id,owner_id,owner,name,kind,visibility,size,logical_path,permissions`; direct mount của người khác có `parent_id=0` để không lộ cha PRIVATE. Cursor là ID ứng viên cuối **đã xét**, kể cả mục bị ACL loại; trang có thể rỗng nhưng vẫn có `next_after_id` để đi tiếp. Không có trang sau thì cursor `null`. Khi JSON vượt 16 KiB, server trả `TOO_LARGE`; client thử lại cùng cursor với limit nhỏ hơn.
 
 Tên dài 1–255 byte, không nhận `.`, `..`, slash, backslash hay control. Trùng tên trả CONFLICT, tài nguyên bận trả BUSY. ACL tối thiểu có owner, PRIVATE, SHARED từ bảng `acl`, PUBLIC đọc/duyệt. LIST cần `r+x`, CWD cần `x`, MKDIR cần `w+x` trên cha, RENAME cần owner và `w+x` trên cha. Owner của tài nguyên nằm dưới thư mục người khác vẫn cần `x` trên từng thư mục cha; truy cập trực tiếp một tài nguyên SHARED/PUBLIC được xem là điểm bắt đầu, không lộ các cha PRIVATE. Chưa có GRANT/REVOKE; test tạo fixture ACL qua SQLite. API storage/lock/reservation và `resource_commit_upload` đã viết cho Hoàng gọi; `storage_open_blob(key,&file)` bổ sung cách mở blob chỉ đọc chung cho COPY/DOWNLOAD, caller phải `fclose`. Giao thức UPLOAD vẫn chờ transfer tích hợp. Nghiệm thu Linux/TCP thực tế còn cần build và chạy test với đủ cJSON/OpenSSL/pkg-config.
 
 ## Ngày 4 phần Hưng
 
-`DELETE {id}` yêu cầu owner và `w+x` ở cha; root bị từ chối, thư mục ngày 4 phải rỗng, lock/reservation trong cây trả `BUSY`. Thành công trả `{id,cleanup_pending}`. File được chuyển vào `storage/trash` trước khi xóa metadata; `cleanup_pending:true` nghĩa là xóa logic đã thành công và rác sẽ được dọn khi khởi động lại. Xóa thư mục đang là cwd đặt cwd của mọi phiên liên quan về root riêng của họ.
+`DELETE {id}` yêu cầu owner và `w+x` ở cha cho mọi mục trong cây; root bị từ chối, lock/reservation trong cây trả `BUSY`. Server xóa metadata con trước cha trong một transaction rồi gọi `unlink()` cho blob; thành công trả `{id}`. Nếu xóa blob lỗi sau commit thì trả `IO_ERROR`, metadata đã bị xóa. Mọi phiên đang đứng trong cây bị xóa được đưa về root riêng.
+
+Snapshot cây cho DELETE/COPY tối đa 1024 node và 64 tầng; quá giới hạn trả `TOO_LARGE` trước khi sửa. API `lock_busy_tree_checked` và `reservation_busy_tree_checked` trả `Result` cùng cờ busy để handler phân biệt lỗi SQLite với tài nguyên rảnh; các hàm `*_busy_tree` cũ vẫn dùng được trong test/caller cũ.
 
 `MOVE {id,dest_parent_id}` yêu cầu owner nguồn và `w+x` ở cha nguồn/đích. Không nhận root, self hoặc descendant; tên trùng trả `CONFLICT`. Thành công trả `{id,parent_id}` và chỉ đổi `parent_id` trong SQLite, giữ nguyên blob và ID.
 
-`COPY {id,dest_parent_id}` ngày 4 chỉ nhận FILE. Server kiểm quyền đọc nguồn và tạo ở đích, giữ read lock/reservation, copy tối đa 64 KiB mỗi lượt event loop. Client nhận đúng một RESPONSE cuối `{id}` khi metadata và blob độc lập đã commit, hoặc lỗi nếu job thất bại. Không có ACK/chunk/progress cho COPY nội bộ. Trên cùng socket, request tiếp theo chờ COPY kết thúc; socket khác vẫn được phục vụ. Bỏ kết nối giữa chừng dọn job/temp/lock.
+`COPY {id,dest_parent_id}` nhận FILE hoặc DIR (cả cây, gồm thư mục rỗng). Server kiểm quyền đọc mọi node nguồn và quyền tạo ở đích, giữ read lock/reservation, copy tối đa 64 KiB mỗi lượt event loop. Mỗi FILE có blob/key độc lập; chỉ sau khi mọi blob đủ size/SHA-256, server publish metadata cây trong một transaction. Client nhận đúng một RESPONSE cuối `{id}` khi commit xong, hoặc lỗi nếu job thất bại. Không có ACK/chunk/progress cho COPY nội bộ. Trên cùng socket, request tiếp theo chờ COPY kết thúc; socket khác vẫn được phục vụ. Bỏ kết nối giữa chừng dọn job/temp/lock/blob chưa publish. COPY DIR vào chính nó hoặc con cháu trả `BAD_REQUEST`.
 
-Audit lưu user/action/resource/result và thời gian từ SQLite. Thất bại ghi audit được báo stderr, không thay đổi kết quả nghiệp vụ đã commit. Chưa có handler transfer của Hoàng; test COPY dùng blob fixture thật.
+Audit lưu user/action/resource/result và thời gian từ SQLite. Thất bại ghi audit được báo stderr, không thay đổi kết quả nghiệp vụ đã commit. Khi Hoàng thay stub bằng transfer thật, gọi `audit_log(user_id, "UPLOAD", resource_id, "OK", NULL)` **sau** khi file và metadata đã commit; lỗi/EOF ghi một kết quả cuối như `IO_ERROR` sau cleanup. Không đưa password, token, payload hoặc đường dẫn blob vào `detail`. Chưa có handler transfer thật của Hoàng; test COPY dùng blob fixture thật.
 
 ## Contract những ngày tiếp theo — chưa implement
 
@@ -54,5 +58,7 @@ Mọi lệnh ngoài PING/REGISTER/LOGIN cần session đã login. Request `{cmd,
 | FOLDER_END/GET_MANIFEST | object rỗng / root_id,cursor | batch result/page |
 
 Transfer: idle → BEGIN/READY → DATA → END(size,sha256 hex) → DONE/idle; lỗi cleanup. Một transfer/socket, không ACK mỗi chunk. Upload chưa DONE không hiện listing. Download giữ lock đến END flush/disconnect. Manifest phải giữ thư mục rỗng, phân trang như LIST/SEARCH để vừa control limit.
+
+Hiện phần Hoàng chưa có `transfer/transfer.c`; build mặc định dùng `compat/hoang_transfer_stub.c` (`// TODO(Hoang): temporary stub`). Các lệnh BEGIN/manifest và frame DATA/END được chuyển qua `transfer.h`, stub chỉ trả `INVALID_STATE`, không trả READY/DONE. Khi Hoàng bàn giao, build với `make -C server TRANSFER_SOURCE=transfer/transfer.c`; chỉ chọn một source. Ba hàm `transfer_on_frame`, `transfer_on_writable`, `transfer_cleanup` giữ chữ ký cũ; bổ sung `transfer_wants_writable` để loop chỉ theo dõi writable lúc download cần sinh chunk, tránh spin khi upload chờ DATA. LOGOUT/EOF gọi cleanup trước khi reset session/slot.
 
 Mã lỗi chung: BAD_REQUEST, UNAUTHENTICATED, FORBIDDEN, NOT_FOUND, CONFLICT, BUSY, INVALID_STATE, TOO_LARGE, IO_ERROR, INTEGRITY_ERROR, INTERNAL_ERROR.

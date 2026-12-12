@@ -18,6 +18,10 @@ int resource_valid_name(const char *name) {
     if (strchr(name, '/') != NULL || strchr(name, '\\') != NULL) {
         return 0;
     }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char ch = (unsigned char)name[i];
+        if (ch < 32 || ch == 127) return 0;
+    }
     return 1;
 }
 
@@ -107,6 +111,8 @@ Result resource_list(int64_t parent_id, int64_t after_id, int limit, ResourceVis
     }
     if (step == SQLITE_DONE) {
         *next_after_id = 0; /* Đã quét hết bảng -> không còn trang sau. */
+    } else if (step != SQLITE_ROW && r == RESULT_OK) {
+        r = IO_ERROR;
     }
     sqlite3_finalize(stmt);
     return r;
@@ -192,6 +198,7 @@ Result resource_reserve_name(int64_t parent_id, const char *name, int client_id)
     if (step == SQLITE_ROW) {
         return CONFLICT;
     }
+    if (step != SQLITE_DONE) return IO_ERROR;
     return reservation_acquire(parent_id, name, client_id);
 }
 
@@ -317,7 +324,48 @@ Result resource_delete(int64_t id) {
 
     /* Nếu là file -> xóa luôn file vật lý `.bin` trên đĩa. */
     if (res.kind == RESOURCE_FILE && res.storage_key[0] != '\0') {
-        storage_remove_blob(res.storage_key);
+        Result removed = storage_remove_blob(res.storage_key);
+        if (removed != RESULT_OK && removed != NOT_FOUND) return IO_ERROR;
     }
     return RESULT_OK;
+}
+
+/* Xóa một cây đã được caller kiểm quyền/busy: con trước cha trong một transaction. */
+Result resource_delete_tree(const TreeSnapshot *tree) {
+    if (tree == NULL || tree->count < 1 || tree->entries[0].resource.parent_id == 0) {
+        return FORBIDDEN;
+    }
+    sqlite3 *db = db_handle();
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "DELETE FROM resources WHERE id=?", -1, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return IO_ERROR;
+    }
+    Result r = RESULT_OK;
+    for (int i = tree->count - 1; i >= 0; --i) {
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        if (sqlite3_bind_int64(stmt, 1, tree->entries[i].resource.id) != SQLITE_OK ||
+            sqlite3_step(stmt) != SQLITE_DONE) {
+            r = IO_ERROR;
+            break;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (r == RESULT_OK && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) r = IO_ERROR;
+    if (r != RESULT_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return r;
+    }
+
+    /* SQLite đã chốt: xóa blob trực tiếp; tiếp tục dọn khi một unlink lỗi. */
+    for (int i = 0; i < tree->count; ++i) {
+        const Resource *item = &tree->entries[i].resource;
+        if (item->kind != RESOURCE_FILE || item->storage_key[0] == '\0') continue;
+        Result removed = storage_remove_blob(item->storage_key);
+        if (removed != RESULT_OK && removed != NOT_FOUND) r = IO_ERROR;
+    }
+    return r;
 }

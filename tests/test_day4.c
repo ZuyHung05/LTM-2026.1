@@ -2,6 +2,7 @@
 #include "../server/database/db.h"
 #include "../server/net/client.h"
 #include "../server/permissions/acl.h"
+#include "../server/protocol/command.h"
 #include "../server/resources/locks.h"
 #include "../server/resources/resource.h"
 #include "../server/resources/storage.h"
@@ -96,9 +97,22 @@ int main(void) {
     client->authenticated = 1;
     client->user_id = 1;
     client->root_id = 1;
+    /* Reserve đích lỗi sau khi đã lấy read lock: COPY phải trả lại khóa nguồn. */
+    assert(reservation_acquire(1, "binary", 2) == RESULT_OK);
+    assert(copy_start(client, source, 1) == CONFLICT);
+    assert(lock_busy_tree(source) == 0);
+    reservation_release(1, "binary", 2);
     assert(copy_start(client, source, 1) == RESULT_OK);
     int done = 0;
     int64_t copy_id = 0;
+    assert(copy_step(client, &done, &copy_id) == RESULT_OK && !done);
+    assert(sqlite3_get_autocommit(db_handle()) == 1);
+    sqlite3_stmt *during = NULL;
+    assert(sqlite3_prepare_v2(db_handle(),
+                              "SELECT count(*) FROM resources WHERE parent_id=1 AND name='binary'",
+                              -1, &during, NULL) == SQLITE_OK);
+    assert(sqlite3_step(during) == SQLITE_ROW && sqlite3_column_int(during, 0) == 0);
+    sqlite3_finalize(during);
     while (!done) {
         assert(copy_step(client, &done, &copy_id) == RESULT_OK);
     }
@@ -109,7 +123,38 @@ int main(void) {
     assert(copied.owner_id == 1 && copied.parent_id == 1);
     assert(strcmp(copied.storage_key, original_key) != 0);
     assert(copied.size == sizeof(payload) && strcmp(copied.sha256, moved.sha256) == 0);
+    /* RESPONSE không còn chỗ sau COMMIT: bản copy và audit OK vẫn được giữ. */
+    client->send_len = BUFFER_CAP;
+    assert(command_copy_finished(client, RESULT_OK, copy_id) == -1);
+    client->send_len = 0;
+    assert(resource_get(copy_id, &copied) == RESULT_OK);
+    sqlite3_stmt *audit_copy = NULL;
+    assert(sqlite3_prepare_v2(db_handle(),
+                              "SELECT count(*) FROM audit_logs WHERE action='COPY' AND result='OK'",
+                              -1, &audit_copy, NULL) == SQLITE_OK);
+    assert(sqlite3_step(audit_copy) == SQLITE_ROW && sqlite3_column_int(audit_copy, 0) == 1);
+    sqlite3_finalize(audit_copy);
     assert(copy_start(client, source, 1) == CONFLICT);
+
+    /* Ngắt slot giữa COPY phải nhả khóa/đặt chỗ, không publish file dở. */
+    int64_t abort_dir = 0;
+    assert(resource_mkdir(1, 1, "aborted", &abort_dir) == RESULT_OK);
+    assert(copy_start(client, source, abort_dir) == RESULT_OK);
+    int64_t aborted_copy_id = 0;
+    assert(copy_step(client, &done, &aborted_copy_id) == RESULT_OK);
+    client_remove(0);
+    assert(resource_reserve_name(abort_dir, "binary", 2) == RESULT_OK);
+    reservation_release(abort_dir, "binary", 2);
+    sqlite3_stmt *check = NULL;
+    assert(sqlite3_prepare_v2(db_handle(), "SELECT count(*) FROM resources WHERE parent_id=?",
+                              -1, &check, NULL) == SQLITE_OK);
+    sqlite3_bind_int64(check, 1, abort_dir);
+    assert(sqlite3_step(check) == SQLITE_ROW && sqlite3_column_int(check, 0) == 0);
+    sqlite3_finalize(check);
+    assert(resource_delete(abort_dir) == RESULT_OK);
+    client->authenticated = 1;
+    client->user_id = 1;
+    client->root_id = 1;
 
     FILE *blob = NULL;
     assert(storage_open_blob(copied.storage_key, &blob) == RESULT_OK);

@@ -25,7 +25,9 @@ static char *read_file_text(const char *path) {
         return NULL;
     }
     size_t n = fread(buf, 1, (size_t)len, f);
-    fclose(f);
+    int failed = ferror(f) || n != (size_t)len;
+    if (fclose(f) != 0) failed = 1;
+    if (failed) { free(buf); return NULL; }
     buf[n] = '\0';
     return buf;
 }
@@ -37,7 +39,8 @@ static int has_users_table(void) {
     if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
-    int found = (sqlite3_step(stmt) == SQLITE_ROW);
+    int step = sqlite3_step(stmt);
+    int found = step == SQLITE_ROW ? 1 : step == SQLITE_DONE ? 0 : -1;
     sqlite3_finalize(stmt);
     return found;
 }
@@ -51,10 +54,15 @@ int db_open(const char *path, const char *schema_path) {
     }
 
     /* Bật khóa ngoại (SQLite mặc định tắt mỗi lần mở kết nối mới). */
-    sqlite3_exec(conn, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
+    if (sqlite3_exec(conn, "PRAGMA foreign_keys = ON", NULL, NULL, NULL) != SQLITE_OK) {
+        db_close();
+        return -1;
+    }
 
     /* Nếu bảng users đã có (server restart trên DB cũ) -> dùng luôn. */
-    if (has_users_table() == 1) {
+    int has_users = has_users_table();
+    if (has_users < 0) { db_close(); return -1; }
+    if (has_users == 1) {
         return 0;
     }
 

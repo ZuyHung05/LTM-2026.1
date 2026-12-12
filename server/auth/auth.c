@@ -40,7 +40,7 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     }
 
     sqlite3 *db = db_handle();
-    sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
 
     /* 1. Thêm user vào bảng `users`. */
     const char *sql_user =
@@ -81,7 +81,10 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     int64_t root_id = sqlite3_last_insert_rowid(db);
 
     /* 3. Chốt transaction và điền Profile trả về. */
-    sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return IO_ERROR;
+    }
     memset(out, 0, sizeof(*out));
     out->id = user_id;
     out->root_id = root_id;

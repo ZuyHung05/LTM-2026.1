@@ -1,6 +1,7 @@
 import pathlib
 import sqlite3
 import unittest
+from contextlib import closing
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -8,7 +9,7 @@ class SchemaTest(unittest.TestCase):
     """Đầu vào schema dự án; đầu ra assertion về constraints/64-bit."""
     def test_schema(self):
         """Tạo DB RAM, kiểm trùng và lưu size lớn; không sửa DB trên disk."""
-        with sqlite3.connect(':memory:') as db:
+        with closing(sqlite3.connect(':memory:')) as db, db:
             db.executescript((ROOT / 'server/database/schema.sql').read_text())
             db.execute("INSERT INTO users(username,salt,password_hash,iterations) VALUES ('a',X'01',X'02',1)")
             with self.assertRaises(sqlite3.IntegrityError):

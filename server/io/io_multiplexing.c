@@ -3,6 +3,7 @@
 #include "../net/client.h"
 #include "../net/stream.h"
 #include "../protocol/command.h"
+#include "../transfer/transfer.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -61,6 +62,7 @@ int run_server_loop(int listener) {
     signal(SIGTERM, handle_stop);
     signal(SIGPIPE, SIG_IGN);
     stopped = 0;
+    int status = 0;
 
     while (!stopped) {
         fd_set reads, writes;
@@ -110,7 +112,7 @@ int run_server_loop(int listener) {
                     FD_SET(c->fd, &reads);
                 }
             }
-            if (c->send_len > c->send_offset) {
+            if (c->send_len > c->send_offset || transfer_wants_writable(c)) {
                 FD_SET(c->fd, &writes);
             }
             if (c->fd > maxfd) {
@@ -125,6 +127,7 @@ int run_server_loop(int listener) {
             if (errno == EINTR) {
                 continue;
             }
+            status = -1;
             break;
         }
 
@@ -145,9 +148,14 @@ int run_server_loop(int listener) {
                 continue;
             }
 
-            if (FD_ISSET(c->fd, &writes) && stream_flush(c) < 0) {
-                client_remove(i);
-                continue;
+            if (FD_ISSET(c->fd, &writes)) {
+                if (stream_flush(c) < 0) {
+                    client_remove(i);
+                    continue;
+                }
+                if (transfer_wants_writable(c) &&
+                    stream_capacity(c) >= HEADER_SIZE + DATA_MAX)
+                    transfer_on_writable(c);
             }
 
             if (FD_ISSET(c->fd, &reads)) {
@@ -166,5 +174,5 @@ int run_server_loop(int listener) {
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         client_remove(i);
     }
-    return 0;
+    return status;
 }
