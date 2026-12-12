@@ -13,8 +13,7 @@ __pycache__/
 *.db-*
 storage/
 .venv/
-/docs/
-!/docs/
+/.scratch/
+/REPORT_HUNG_DAYS5_10.md
 /docs/*
 !/docs/protocol.md
-!/docs/hung-demo.md

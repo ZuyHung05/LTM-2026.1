@@ -36,18 +36,17 @@ make -C server clean
 make -C server TRANSFER_SOURCE=transfer/transfer.c
 ```
 
-Chạy lại `make -C server test` với cùng `TRANSFER_SOURCE` để kiểm tích hợp; test C `test_day4` vẫn dùng stub riêng cho fixture. Các test hiện tại xác nhận core qua TCP/SQLite/blob thật, chưa xác nhận upload/download hoặc Web thật. Xem [báo cáo Hưng ngày 5–10](REPORT_HUNG_DAYS5_10.md) để biết kết quả nghiệm thu và phần còn chặn.
+Chạy lại `make -C server test` với cùng `TRANSFER_SOURCE` để kiểm tích hợp; test C `test_day4` vẫn dùng stub riêng cho fixture. Các test hiện tại xác nhận core qua TCP/SQLite/blob thật, chưa xác nhận upload/download hoặc Web thật.
 
-## Nội dung
+## Cấu trúc
 
-- [Quy tắc triển khai](AGENTS.md).
+- `server/`: server C, schema SQLite và các module nghiệp vụ.
+- `tests/`: unit test, TCP integration test và phép thử COPY file lớn chạy thủ công.
+- [docs/protocol.md](docs/protocol.md): contract TLP, lệnh, quyền và lỗi.
+- [AGENTS.md](AGENTS.md) và [kế hoạch 10 ngày](IT4062_Nhom6_File_Server_Plan_10_ngay.md): quy tắc và phân công dự án.
 
-`tests/` có trong repo để `make -C server test` chạy từ bản clone sạch. `docs/protocol.md` ghi contract TLP; các ghi chú cá nhân khác trong `docs/` vẫn ở máy nhóm. Transfer thật và TCP client/bridge của Hoàng chưa có trên nhánh này.
-
-## Kiểm chứng hiện tại
-
-Trên macOS, `make -C server clean && make -C server test` đã pass với Homebrew `pkgconf`/`cjson`, gồm test C và TCP integration Python. Linux/WSL vẫn là môi trường nghiệm thu chính thức; xem báo cáo để biết lệnh và kết quả gần nhất. PBKDF2 chạy đồng bộ trong event loop nên cần đo độ trễ PING của client khác khi đăng ký/đăng nhập.
+`make -C server test` chạy được từ bản clone sạch. Phần transfer thật và TCP client/bridge của Hoàng chưa có trong repo.
 
 ## Tham khảo
 
-Khung socket/select/client/queue tham khảo dự án học tập [MaiMinhQuan/IT4062-file-sharing](https://github.com/MaiMinhQuan/IT4062-file-sharing), bản local ở thư mục ngang cấp `IT4062-file-sharing`. Code TLP, SQLite/auth và dispatcher được viết cho nhóm 6 theo kế hoạch 10 ngày. Chưa chuyển code group/MySQL/Base64 của repo cũ vào sản phẩm.
+Khung socket/select/client/queue tham khảo dự án học tập [MaiMinhQuan/IT4062-file-sharing](https://github.com/MaiMinhQuan/IT4062-file-sharing). Code TLP, SQLite/auth và dispatcher được viết cho nhóm 6 theo kế hoạch 10 ngày.
