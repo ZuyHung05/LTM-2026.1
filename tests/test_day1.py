@@ -620,7 +620,8 @@ class ServerTest(unittest.TestCase):
         with self.connect() as a, self.connect() as b, self.connect() as c:
             pa = self.request(a, 'REGISTER', {'username':'acla','password':'password123'})['data']
             pb = self.request(b, 'REGISTER', {'username':'aclb','password':'password123'})['data']
-            self.request(c, 'REGISTER', {'username':'aclc','password':'password123'})
+            pc = self.request(c, 'REGISTER',
+                              {'username':'aclc','password':'password123'})['data']
             self.request(a, 'LOGIN', {'username':'acla','password':'password123'})
             self.request(b, 'LOGIN', {'username':'aclb','password':'password123'})
             self.request(c, 'LOGIN', {'username':'aclc','password':'password123'})
@@ -634,8 +635,19 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.request(b, 'CWD', {'id':hidden})['code'], 'FORBIDDEN')
             self.assertTrue(self.request(b, 'CWD', {'id':shared})['ok'])
             self.assertEqual(self.request(c, 'CWD', {'id':shared})['code'], 'FORBIDDEN')
+            self.assertEqual(self.request(c, 'LIST', {'parent_id':shared})['code'], 'FORBIDDEN')
+            self.assertEqual(self.request(c, 'COPY',
+                                          {'id':shared,'dest_parent_id':pc['root_id']})['code'],
+                             'FORBIDDEN')
             self.assertEqual(self.request(b, 'MKDIR',
                                           {'parent_id':shared,'name':'child'})['code'], 'FORBIDDEN')
+            self.assertTrue(self.request(b, 'LIST', {'parent_id':shared})['ok'])
+            self.assertEqual(self.request(b, 'DELETE', {'id':shared})['code'], 'FORBIDDEN')
+            self.assertEqual(self.request(b, 'MOVE',
+                                          {'id':shared,'dest_parent_id':pb['root_id']})['code'],
+                             'FORBIDDEN')
+            self.assertTrue(self.request(b, 'COPY',
+                                         {'id':shared,'dest_parent_id':pb['root_id']})['ok'])
             self.assertEqual(self.request(b, 'SEARCH', {'query':'shared'})['data']['items'][0]
                              ['logical_path'], '/shared')
             self.assertEqual(self.request(b, 'LIST_SHARED', {})['data']['items'][0]
@@ -654,6 +666,11 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.request(b, 'CWD', {'id':child})['code'], 'FORBIDDEN')
             self.assertEqual(self.request(b, 'LIST', {'parent_id':shared})['code'], 'FORBIDDEN')
             self.assertEqual(self.request(b, 'LIST_SHARED', {})['data']['items'], [])
+            self.assertEqual(self.request(b, 'COPY',
+                                          {'id':shared,'dest_parent_id':pb['root_id']})['code'],
+                             'FORBIDDEN')
+            self.assertNotIn(shared, [item['id'] for item in self.request(
+                b, 'SEARCH', {'query':'shared'})['data']['items']])
             self.assertEqual(self.request(c, 'SEARCH', {'query':'shared'})['data']['items'], [])
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute("UPDATE resources SET visibility='PUBLIC' WHERE id=?", (shared,))

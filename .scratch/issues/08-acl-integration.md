@@ -21,8 +21,8 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 
 ## Acceptance Criteria
 
-- [ ] Mọi handler có ma trận allow/deny và test phù hợp, không chỉ UI ẩn nút.
+- [x] Mọi handler có ma trận allow/deny và test phù hợp, không chỉ UI ẩn nút.
 - [x] Subtree có một node deny thì mutation/copy không báo thành công một phần.
 - [x] Direct share mount hợp lệ hoạt động nhưng không lộ ancestor private, quyền của owner trong cây người khác đúng.
-- [ ] Cùng hành động cho cùng user/resource nhất quán qua ID và các view.
+- [x] Cùng hành động cho cùng user/resource nhất quán qua ID và các view.
 - [x] Core fixture pass ghi riêng; nghiệm thu lệnh quản lý ACL thật BLOCKED tới H-ACL.
