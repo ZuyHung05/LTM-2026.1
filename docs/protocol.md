@@ -35,6 +35,7 @@ Snapshot cây cho DELETE/COPY tối đa 1024 node và 64 tầng; quá giới h�
 `COPY {id,dest_parent_id}` nhận FILE hoặc DIR (cả cây, gồm thư mục rỗng). Server kiểm quyền đọc mọi node nguồn và quyền tạo ở đích, giữ read lock/reservation, copy tối đa 64 KiB mỗi lượt event loop. Mỗi FILE có blob/key độc lập; chỉ sau khi mọi blob đủ size/SHA-256, server publish metadata cây trong một transaction. Client nhận đúng một RESPONSE cuối `{id}` khi commit xong, hoặc lỗi nếu job thất bại. Không có ACK/chunk/progress cho COPY nội bộ. Trên cùng socket, request tiếp theo chờ COPY kết thúc; socket khác vẫn được phục vụ. Bỏ kết nối giữa chừng dọn job/temp/lock/blob chưa publish. COPY DIR vào chính nó hoặc con cháu trả `BAD_REQUEST`.
 
 Audit lưu user/action/resource/result và thời gian từ SQLite. Thất bại ghi audit được báo stderr, không thay đổi kết quả nghiệp vụ đã commit. Khi Hoàng thay stub bằng transfer thật, gọi `audit_log(user_id, "UPLOAD", resource_id, "OK", NULL)` **sau** khi file và metadata đã commit; lỗi/EOF ghi một kết quả cuối như `IO_ERROR` sau cleanup. Không đưa password, token, payload hoặc đường dẫn blob vào `detail`. Chưa có handler transfer thật của Hoàng; test COPY dùng blob fixture thật.
+Với LOGIN/GET_PROFILE/UPDATE_PROFILE, `resource_id` là SQL NULL vì `data.id` là user ID; REGISTER thành công ghi `root_id` vào `resource_id`.
 
 ## Contract những ngày tiếp theo — chưa implement
 

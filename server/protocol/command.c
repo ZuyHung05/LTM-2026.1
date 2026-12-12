@@ -660,7 +660,8 @@ int command_dispatch(Client *c, const Frame *f) {
 
     /* Ghi audit_log cho các lệnh (bỏ qua PING). */
     if (actor == 0 && c->user_id > 0) actor = c->user_id;
-    if (res_id == 0 && data != NULL) json_id(cJSON_GetObjectItemCaseSensitive(data, "id"), &res_id);
+    if (res_id == 0 && data != NULL && is_resource_cmd(cmd))
+        json_id(cJSON_GetObjectItemCaseSensitive(data, "id"), &res_id);
     if (strcmp(cmd, "REGISTER") == 0 && r == RESULT_OK && data != NULL) {
         json_id(cJSON_GetObjectItemCaseSensitive(data, "id"), &actor);
         json_id(cJSON_GetObjectItemCaseSensitive(data, "root_id"), &res_id);

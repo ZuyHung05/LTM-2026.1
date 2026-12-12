@@ -23,7 +23,7 @@ test_tree: ../tests/test_tree.c resources/tree.c resources/resource.c resources/
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
 test_storage: ../tests/test_storage.c resources/storage.c database/db.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
-test_day4: ../tests/test_day4.c copy/copy.c database/db.c net/client.c net/stream.c protocol/frame.c protocol/command.c permissions/acl.c resources/resource.c resources/tree.c resources/search.c resources/locks.c resources/storage.c auth/auth.c auth/hash.c utils/audit.c compat/hoang_transfer_stub.c
+test_day4: ../tests/test_day4.c copy/copy.c database/db.c io/io_multiplexing.c net/client.c net/stream.c protocol/frame.c protocol/command.c permissions/acl.c resources/resource.c resources/tree.c resources/search.c resources/locks.c resources/storage.c auth/auth.c auth/hash.c utils/audit.c compat/hoang_transfer_stub.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
 test: file_server test_frame test_stream test_day3 test_auth_errors test_tree test_storage test_day4
 	./test_frame

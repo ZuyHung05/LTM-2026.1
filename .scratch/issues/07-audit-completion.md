@@ -20,7 +20,7 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 
 ## Acceptance Criteria
 
-- [ ] Mỗi action đã kết thúc có time/actor/resource/result đúng, PING không ghi.
+- [x] Mỗi action đã kết thúc có time/actor/resource/result đúng, PING không ghi.
 - [x] REGISTER user và root không bị nhầm ID; logout giữ actor trước reset.
 - [x] Copy dài chỉ ghi kết quả cuối hoặc disconnect, không trùng và không ghi success sớm.
 - [x] Invalid/unknown request log metadata an toàn; không password/hash/salt/token/payload.

@@ -23,5 +23,5 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 - [x] Ma trận BUSY/CONFLICT/FORBIDDEN/root/cycle có assert và không làm hỏng nguồn.
 - [x] Sau disconnect, không còn stale lock/reserve/cwd; kết quả copy độc lập hash/size đúng.
 - [x] Preflight deny/SQL fail không để cây bị sửa một phần; unlink sau commit báo đúng giới hạn.
-- [ ] Audit cuối đầy đủ không duplicate/secret qua restart.
+- [x] Audit cuối đầy đủ không duplicate/secret qua restart.
 - [x] Có danh sách P0 và bằng chứng retest; phần transfer thật vẫn gated H-TRANSFER, không gộp harness thành pass thực tế.

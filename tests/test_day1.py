@@ -265,6 +265,85 @@ class ServerTest(unittest.TestCase):
             self.assertIn('Audit failed: action=MKDIR code=OK',
                           self.stderr_path.read_text())
 
+    def test_audit_core_actions_survive_restart(self):
+        """Audit auth/CRUD/search/stub giữ actor, resource, result và không lộ mật khẩu."""
+        with self.connect() as c:
+            profile = self.request(c, 'REGISTER',
+                                   {'username':'auditowner','password':'password123'})['data']
+            self.assertEqual(self.request(c, 'LOGIN',
+                                          {'username':'auditowner','password':'wrongpass'})['code'],
+                             'UNAUTHENTICATED')
+            self.assertTrue(self.request(c, 'LOGIN',
+                                         {'username':'auditowner','password':'password123'})['ok'])
+            self.assertTrue(self.request(c, 'GET_PROFILE', {})['ok'])
+            self.assertTrue(self.request(c, 'UPDATE_PROFILE', {'display_name':'Audit Owner'})['ok'])
+            folder = self.request(c, 'MKDIR', {'name':'audit-folder'})['data']['id']
+            self.assertTrue(self.request(c, 'CWD', {'id':folder})['ok'])
+            self.assertTrue(self.request(c, 'CWD', {'id':profile['root_id']})['ok'])
+            self.assertTrue(self.request(c, 'LIST', {'parent_id':profile['root_id']})['ok'])
+            self.assertTrue(self.request(c, 'SEARCH', {'query':'audit-folder'})['ok'])
+            self.assertTrue(self.request(c, 'LIST_SHARED', {})['ok'])
+            self.assertTrue(self.request(c, 'LIST_PUBLIC', {})['ok'])
+            copied = self.request(c, 'COPY',
+                                  {'id':folder,'dest_parent_id':profile['root_id']})
+            self.assertEqual(copied['code'], 'CONFLICT')
+            target = self.request(c, 'MKDIR', {'name':'target'})['data']['id']
+            copy_id = self.request(c, 'COPY',
+                                   {'id':folder,'dest_parent_id':target})['data']['id']
+            self.assertTrue(self.request(c, 'DELETE', {'id':copy_id})['ok'])
+            self.assertTrue(self.request(c, 'MOVE',
+                                         {'id':folder,'dest_parent_id':target})['ok'])
+            self.assertTrue(self.request(c, 'RENAME',
+                                         {'id':folder,'name':'audit-renamed'})['ok'])
+            self.assertEqual(self.request(c, 'UPLOAD_BEGIN', {})['code'], 'INVALID_STATE')
+            self.assertTrue(self.request(c, 'LOGOUT', {})['ok'])
+            c.sendall(frame(b'{'))
+            self.assertEqual(response(c)['code'], 'BAD_REQUEST')
+            self.assertTrue(self.request(c, 'PING', {})['ok'])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            rows = db.execute('SELECT user_id,action,resource_id,result,detail,created_at '
+                              'FROM audit_logs ORDER BY id').fetchall()
+        self.assertTrue(all(row[5] for row in rows))
+        self.assertEqual(next(row for row in rows if row[1]=='REGISTER')[:4],
+                         (profile['id'],'REGISTER',profile['root_id'],'OK'))
+        self.assertIn((None,'LOGIN',None,'UNAUTHENTICATED'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'LOGIN',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'GET_PROFILE',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'UPDATE_PROFILE',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'MKDIR',folder,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'CWD',folder,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'LIST',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'SEARCH',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'LIST_SHARED',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'LIST_PUBLIC',None,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'DELETE',copy_id,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'MOVE',folder,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'RENAME',folder,'OK'), [row[:4] for row in rows])
+        self.assertIn((profile['id'],'TRANSFER',None,'INVALID_STATE'),
+                      [row[:4] for row in rows])
+        self.assertIn((profile['id'],'LOGOUT',None,'OK'), [row[:4] for row in rows])
+        self.assertEqual(sum(row[1]=='COPY' and row[3]=='OK' for row in rows),1)
+        self.assertEqual(sum(row[1]=='PING' for row in rows),0)
+        self.assertEqual(sum(row[1]=='INVALID_REQUEST' for row in rows),1)
+        self.assertNotIn('password123', str(rows))
+        self.assertNotIn('wrongpass', str(rows))
+        self.stop()
+        self.process = subprocess.Popen([str(ROOT/'server/file_server'),str(self.port),str(self.db)],
+                                        stdout=subprocess.DEVNULL,stderr=self.stderr_file,
+                                        cwd=self.temp.name)
+        restarted = False
+        for _ in range(100):
+            try:
+                with self.connect() as ready:
+                    ready.sendall(frame())
+                    if response(ready)['ok']:
+                        restarted = True
+                        break
+            except (OSError, EOFError): time.sleep(.02)
+        self.assertTrue(restarted)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            self.assertEqual(db.execute('SELECT count(*) FROM audit_logs').fetchone()[0],len(rows))
+
     def test_day3_resources(self):
         """Kiểm CRUD ngày 3 trên hai socket và quyền riêng tư qua TLP."""
         with self.connect() as a, self.connect() as b:

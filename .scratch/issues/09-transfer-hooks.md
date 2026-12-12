@@ -25,5 +25,5 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 - [x] Build chọn stub/real rõ ràng, không duplicate symbol, không weak fallback im lặng.
 - [x] Stub không trả READY/DONE hoặc tạo dữ liệu giả; báo cáo core chạy stub.
 - [x] Frame được dùng trước memmove; read/write set theo capacity, không spin vì stub writable.
-- [ ] Cleanup trước reset slot, lock giải phóng đúng chủ; không xen COPY và transfer cùng socket.
+- [x] Cleanup trước reset slot, lock giải phóng đúng chủ; không xen COPY và transfer cùng socket.
 - [x] Cổng real integration chỉ PASS sau H-TRANSFER, H-ACL; browser/folder smoke sau H-WEB/H-FOLDER.

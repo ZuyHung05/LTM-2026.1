@@ -1,5 +1,6 @@
 #include "../server/copy/copy.h"
 #include "../server/database/db.h"
+#include "../server/io/io_multiplexing.h"
 #include "../server/net/client.h"
 #include "../server/permissions/acl.h"
 #include "../server/protocol/command.h"
@@ -8,6 +9,7 @@
 #include "../server/resources/storage.h"
 #include "../server/utils/audit.h"
 #include <assert.h>
+#include <netinet/in.h>
 #include <openssl/sha.h>
 #include <signal.h>
 #include <sqlite3.h>
@@ -16,7 +18,14 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t saw_usr1 = 0;
+
+/* Ghi nhận tín hiệu ngắt select trong test, không làm thay đổi server loop. */
+static void handle_usr1(int sig) { (void)sig; saw_usr1 = 1; }
 
 /* Tạo 1 file test có blob thật trên đĩa và dòng metadata trong SQLite. */
 static int64_t create_file(int64_t parent, const char *name, const void *bytes, size_t length,
@@ -172,10 +181,16 @@ int main(void) {
     /* Ngắt slot giữa COPY phải nhả khóa/đặt chỗ, không publish file dở. */
     int64_t abort_dir = 0;
     assert(resource_mkdir(1, 1, "aborted", &abort_dir) == RESULT_OK);
+    client->transfer = (struct Transfer *)1;
+    assert(copy_start(client, source, abort_dir) == INVALID_STATE);
+    client->transfer = NULL;
     assert(copy_start(client, source, abort_dir) == RESULT_OK);
     int64_t aborted_copy_id = 0;
     assert(copy_step(client, &done, &aborted_copy_id) == RESULT_OK);
+    assert(lock_acquire(2, LOCK_READ, 1) == RESULT_OK);
     client_remove(0);
+    assert(lock_busy_tree(2) == 1); /* Cleanup slot 0 không nhả khóa của slot 1. */
+    lock_release(2, 1);
     assert(resource_reserve_name(abort_dir, "binary", 2) == RESULT_OK);
     reservation_release(abort_dir, "binary", 2);
     sqlite3_stmt *check = NULL;
@@ -269,6 +284,35 @@ int main(void) {
     sqlite3_finalize(stmt);
 
     assert(resource_delete(source) == RESULT_OK);
+
+    /* SIGUSR1 ngắt select(); loop phải tiếp tục đến SIGTERM rồi thoát mã 0. */
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0 && set_nonblocking(listener) == 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(listener, 1) == 0);
+    struct sigaction act = {0}, old_act;
+    act.sa_handler = handle_usr1;
+    assert(sigemptyset(&act.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &act, &old_act) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        struct timespec pause_time = {0, 50000000};
+        nanosleep(&pause_time, NULL);
+        kill(getppid(), SIGUSR1);
+        nanosleep(&pause_time, NULL);
+        kill(getppid(), SIGTERM);
+        _exit(0);
+    }
+    assert(run_server_loop(listener) == 0 && saw_usr1);
+    int child_status = 0;
+    assert(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status));
+    assert(sigaction(SIGUSR1, &old_act, NULL) == 0);
+    close(listener);
     db_close();
     assert(rmdir("storage/tmp") == 0);
     assert(rmdir("storage/blobs") == 0);

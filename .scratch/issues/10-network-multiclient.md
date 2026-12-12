@@ -22,6 +22,6 @@ Với thay đổi C: build `-std=c11 -Wall -Wextra` sạch, chạy test liên qu
 
 - [x] Không mất/trộn response hoặc bỏ quên frame trong recv_buf; buffer/queue bounded.
 - [x] Slow reader không làm client khác mất LIST/LOGIN/PING; lưu RTT thực đo, không khẳng định độ trễ chưa đo.
-- [ ] EOF/lỗi thật dọn slot/session/copy/transfer/locks; EINTR/EAGAIN không đóng nhầm hay spin.
+- [x] EOF/lỗi thật dọn slot/session/copy/transfer/locks; EINTR/EAGAIN không đóng nhầm hay spin.
 - [x] Malformed header đóng đúng contract, lỗi nghiệp vụ giữ socket; SIGPIPE không giết server.
 - [x] Suite Linux sạch và báo cáo feature freeze ghi lỗi còn mở, mock vs real rõ ràng.
