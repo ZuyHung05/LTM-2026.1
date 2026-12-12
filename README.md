@@ -18,6 +18,15 @@ make -C server test
 make -C server clean
 ```
 
+Test thủ công COPY nội bộ với blob thật `2 GiB + 1 byte` (cần ít nhất khoảng 4.5 GiB trống cho nguồn và bản sao; chọn filesystem có đủ dung lượng, tránh `/tmp` dạng tmpfs):
+
+```bash
+make -C server
+python3 tests/manual_copy_large.py --temp-dir /duong/dan/co-du-dung-luong
+```
+
+Script ghi byte thật, đối chiếu byte count/SHA-256 hai blob, dung lượng cấp phát, RSS của server và PING RTT khi COPY. Đây là phép thử COPY nội bộ, không phải T05 upload/download 30 GB.
+
 CLI: `./server/file_server [port] [db_path] [schema_path]`. Mặc định port 1234, DB `file_server.db` trong thư mục làm việc, schema cạnh file thực thi (`server/database/schema.sql`). DB tạo lúc khởi động và giữ tài khoản qua restart. Server bind IPv4 INADDR_ANY, tối đa 30 TCP slots. SIGINT/SIGTERM dừng server và đóng socket; thao tác auth/resource ghi vào `audit_logs`.
 
 Mặc định Makefile link `server/compat/hoang_transfer_stub.c`: frame upload/download trả `INVALID_STATE`, không báo hoàn tất giả. Khi Hoàng bàn giao implementation thật cùng contract `transfer.h`, chọn rõ source khi build:

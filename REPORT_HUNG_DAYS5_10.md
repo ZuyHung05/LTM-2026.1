@@ -38,6 +38,7 @@ Trạng thái: **core Hưng đã build/test trên Linux; nghiệm thu chung chư
 - Ma trận ACL core A/B/C nay thử cùng ID qua CWD/LIST/MKDIR/RENAME/DELETE/MOVE/COPY/SEARCH/LIST_SHARED và kiểm sau revoke; B có `r+x` đọc/copy vào root riêng nhưng không sửa nguồn, C bị từ chối, grant `rwx` mới cho B tạo con. Test Linux/macOS của case này pass. Lệnh GRANT/REVOKE thật vẫn chờ Hoàng.
 - Test audit qua restart kiểm REGISTER, LOGIN đúng/sai, profile, CWD/LIST, CRUD, SEARCH/views, COPY conflict/success, stub transfer lỗi, LOGOUT, JSON lỗi: `created_at`, actor, resource, result đúng; COPY OK một lần, không log PING/password. Test này phát hiện LOGIN thành công từng ghi user ID vào `resource_id`; dispatcher đã sửa để auth profile không ghi nhầm resource ID, còn REGISTER vẫn ghi `root_id`. Full suite Linux/macOS pass sau sửa.
 - Test C xác nhận COPY từ chối khi cùng socket đang có transfer state, cleanup slot 0 giữ nguyên lock thuộc slot 1. Tín hiệu `SIGUSR1` ngắt vòng `select()` rồi `SIGTERM` dừng server: `run_server_loop()` trả 0 trên macOS và Linux. `test_stream` đã ép `EAGAIN`/partial send; TCP test đóng kết nối kiểm EOF/session/COPY cleanup.
+- Test thủ công `python3 tests/manual_copy_large.py --temp-dir /home/duyhung.guest` trên Linux ghi thật và COPY `2,147,483,649` byte: SHA-256 nguồn/đích cùng `8dcf013d2a4b79c44987f7ef5e3751dff887be96fe32332782c135258ae10726`, mỗi blob cấp phát `2,147,491,840` byte (không sparse), COPY 2.82 s, PING RTT 1.11 ms, `VmHWM` server tăng 60 KiB. Log JSON `/tmp/it4062-large-copy.json` trong VM. Lượt đầu dùng `/tmp` tmpfs 2 GiB thất bại khi ghi nguồn; chuyển sang ext4 có 35 GiB trống rồi test pass. Đây là COPY nội bộ, không tính pass T05 transfer hai chiều.
 - Race COPY cây 16 MiB với 3 socket: DELETE/RENAME/MOVE/MKDIR trong cây trả BUSY, COPY trùng đích CONFLICT; sau job có thể RENAME nguồn. Lượt Linux cuối đo PING RTT 1.59 ms và LIST RTT 0.46 ms khi COPY đang chạy. Với 30 slot và một slow reader, socket khác LOGIN 70.41 ms, LIST 0.24 ms, PING 0.09 ms. Các số đo là của fixture core, không phải transfer 30 GB.
 - Test harness chờ PING sau khi khởi động để tránh mở fixture DB khi server đang chạy schema.
 - Test C ngày 4 ngắt client giữa COPY cây, kiểm temp/blob chưa publish, lock và reservation được dọn. Test TCP đóng socket sau 2000 PING ghép gói, server vẫn trả PING ở kết nối sau (`SIGPIPE`).
@@ -52,7 +53,7 @@ Trạng thái: **core Hưng đã build/test trên Linux; nghiệm thu chung chư
 | T02 | PASS core trên Linux | 30 slots, slow reader; LOGIN/LIST/PING RTT 70.41/0.24/0.09 ms; COPY race 3 socket |
 | T03 | PASS core trên Linux | Auth/profile, duplicate, session reset, rollback và DB restart |
 | T04 | NOT RUN | Thiếu upload/download thật của Hoàng; COPY fixture không thay thế |
-| T05 | NOT RUN | Thiếu transfer thật, dung lượng 30 GB và đo hai chiều |
+| T05 | NOT RUN | Thiếu transfer thật, dung lượng 30 GB và đo hai chiều; COPY nội bộ >2 GiB đã pass riêng |
 | T06 | NOT RUN | Stub không có transfer state/part để ngắt giữa upload/download |
 | T07 | NOT RUN | Chưa có manifest/folder transfer/2 worker; COPY cây nội bộ đã test riêng |
 | T08 | PASS core trên Linux | CRUD, root/cycle/trùng, COPY blob/key độc lập, DELETE recursive |
@@ -68,7 +69,7 @@ Sơ đồ core và kịch bản vấn đáp có trong `docs/hung-demo.md`. Khôn
 ## Còn lại theo DAG
 
 - Feature freeze core: **không có P0 core đã biết còn mở** sau lượt Linux và sanitizer. Lỗi tìm thấy trong lượt test cuối là `ResourceWarning` của fixture SQLite Python 3.14; đã sửa bằng `closing(...)` và retest toàn suite Linux pass sạch. Một lượt sanitizer đầu chạy sai cwd nên không tìm được schema; chạy lại từ `server/` pass. Đây là lỗi harness/lệnh chạy, không phải lỗi server.
-- Core ticket 01–11 đã đạt mọi AC trong phạm vi fixture, cùng test Linux; gate transfer/ACL/Web thật vẫn nằm ở ticket 12–14. Chưa chạy file >2 GiB và transfer 30 GB.
+- Core ticket 01–11 đã đạt mọi AC trong phạm vi fixture, cùng test Linux; gate transfer/ACL/Web thật vẫn nằm ở ticket 12–14. COPY nội bộ >2 GiB đã chạy, transfer 30 GB chưa có module để chạy.
 - Ticket 08–09 còn real sub-gate quản lý ACL và transfer của Hoàng; ticket 12 cần H-ACL, H-TRANSFER, H-FOLDER, H-WEB trước khi chạy T04–T07/T13/30 GB. Owner của các module còn thiếu là Hoàng; Hưng chạy lại integration/core và đo 30 GB sau khi source thật được bàn giao. VM hiện có 36 GiB trống, không đủ chứa source và bản tải 30 GB đồng thời; T05 cần thêm disk thật trước khi chạy.
 - `git ls-remote --heads origin` ngày đối chiếu chỉ có `main`, hai nhánh ngày 3–4 của Hưng và `hung_dev`; không có nhánh transfer/ACL/Web của Hoàng để lấy module thật. Đây là bằng chứng thiếu phụ thuộc, không phải bằng chứng tính năng đã pass.
 - Ticket 13–14 đã có clone sạch commit nhánh tính năng trên Linux; còn diễn tập hai người và release gate. Không tag/release khi các blocking edge trên chưa đạt. Bảng T01–T14 dùng trạng thái PASS/FAIL/NOT RUN cho case đầy đủ; hiện không có FAIL đã biết, các case real integration chưa chạy được ghi NOT RUN.
