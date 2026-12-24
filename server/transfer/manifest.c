@@ -87,14 +87,20 @@ Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
 
     *data = cJSON_CreateObject();
     cJSON *ids = cJSON_AddArrayToObject(*data, "folder_ids");
+    /* Cả trang trong một transaction: một mục lỗi thì không tạo thư mục nào của trang. */
+    if (sqlite3_exec(db_handle(), "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
+    Result r = RESULT_OK;
     const cJSON *entry = NULL;
     cJSON_ArrayForEach(entry, entries) {
         int64_t folder_id = 0;
-        Result r = add_entry(c, root_id, entry, &folder_id);
-        if (r != RESULT_OK) return r;
+        r = add_entry(c, root_id, entry, &folder_id);
+        if (r != RESULT_OK) break;
         cJSON_AddItemToArray(ids, cJSON_CreateNumber((double)folder_id));
     }
-    return RESULT_OK;
+    if (r == RESULT_OK && sqlite3_exec(db_handle(), "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        r = IO_ERROR;
+    if (r != RESULT_OK) sqlite3_exec(db_handle(), "ROLLBACK", NULL, NULL, NULL);
+    return r;
 }
 
 /** @brief Ghép đường dẫn "goc/a/b" của một mục trong snapshot; trả 0 nếu quá dài. */
@@ -137,7 +143,7 @@ static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *
 /**
  * @brief Xử lý GET_MANIFEST {id, cursor?}: duyệt DFS cây và trả một trang.
  *
- * @param[out] data  `{entries:[{id, path, kind, size}], next_cursor}`; null khi hết.
+ * @param[out] data  `{entries:[{id, path, kind, size}], total, next_cursor}`; null khi hết.
  */
 Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
@@ -155,6 +161,7 @@ Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
         r = fill_page(c, tree, &index, cJSON_AddArrayToObject(*data, "entries"));
         if (index < tree->count) cJSON_AddNumberToObject(*data, "next_cursor", index);
         else cJSON_AddNullToObject(*data, "next_cursor");
+        cJSON_AddNumberToObject(*data, "total", tree->count);
     }
     free(tree);
     return r;

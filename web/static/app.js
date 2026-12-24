@@ -27,7 +27,11 @@ async function callApi(method, url, body) {
     options.body = JSON.stringify(body);
   }
   const reply = await (await fetch(url, options)).json();
-  if (!reply.ok) throw new Error(ERRORS[reply.code] || reply.code);
+  if (!reply.ok) {
+    const error = new Error(ERRORS[reply.code] || reply.code);
+    error.code = reply.code;
+    throw error;
+  }
   return reply.data;
 }
 
@@ -58,8 +62,12 @@ async function run(action) {
 const credentials = () => ({username: $('username').value, password: $('password').value});
 
 async function login() {
-  me = await callApi('POST', '/api/login', credentials());
+  await enter(await callApi('POST', '/api/login', credentials()));
   $('password').value = '';
+}
+
+async function enter(profile) {
+  me = profile;
   $('login-form').hidden = true;
   $('app').hidden = false;
   showProfile();
@@ -75,6 +83,8 @@ on('register', 'click', async () => {
   await callApi('POST', '/api/register', credentials());
   await login();
 });
+/* Tải lại trang thì dùng tiếp phiên cũ, không phải đăng nhập lại. */
+send('GET_PROFILE').then(enter).catch(() => {});
 on('logout', 'click', async () => { await callApi('POST', '/api/logout'); location.reload(); });
 on('edit-profile', 'click', async () => {
   const name = prompt('Tên hiển thị mới', me.display_name);
@@ -98,8 +108,19 @@ async function openFolder(item) {
   await refresh();
 }
 
-function listPage(cursor) {
-  const args = cursor ? {after_id: cursor} : {};
+/* Đường dẫn dài có thể làm một trang vượt 16 KiB: xin lại trang nhỏ hơn. */
+async function listPage(cursor) {
+  for (let limit = 20; ; limit = Math.floor(limit / 2)) {
+    try {
+      return await requestPage(cursor, limit);
+    } catch (error) {
+      if (error.code !== 'TOO_LARGE' || limit === 1) throw error;
+    }
+  }
+}
+
+function requestPage(cursor, limit) {
+  const args = cursor ? {limit, after_id: cursor} : {limit};
   if (currentFolder()) return send('LIST', {...args, parent_id: currentFolder().id});
   if (view === 'shared') return send('LIST_SHARED', args);
   if (view === 'public') return send('LIST_PUBLIC', args);
@@ -197,7 +218,12 @@ async function renameItem(item) {
 
 async function deleteItem(item) {
   if (!confirm(`Xóa "${item.name}"?`)) return;
-  await send('DELETE', {id: item.id});
+  try {
+    await send('DELETE', {id: item.id});
+  } catch (error) {
+    if (error.code !== 'FORBIDDEN') throw error;
+    throw new Error('Không xóa được: bên trong có thể có mục của người khác');
+  }
   await refresh();
 }
 
@@ -321,6 +347,9 @@ on('upload-folder', 'click', async () => {
   const folder = await window.showDirectoryPicker();
   const entries = [];
   await readLocalFolder(folder, '', entries);
+  if (entries.length > 5000 || entries.some(entry => entry.path.split('/').length > 64)) {
+    throw new Error('Thư mục quá lớn: tối đa 5000 mục và 64 tầng');
+  }
   const manifest = entries.map(({path, kind}) => ({path, kind}));
   const {folder_ids} = await callApi('POST', '/api/manifest',
                                      {parent_id: currentFolder().id, entries: manifest});

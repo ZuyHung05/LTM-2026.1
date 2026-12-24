@@ -17,6 +17,8 @@ int transfer_on_frame(Client *c, const Frame *f);
 int transfer_wants_writable(const Client *c);
 /* Đọc một khúc 64 KiB của file download vào bộ đệm gửi; trả -1 nếu phải đóng kết nối. */
 int transfer_on_writable(Client *c);
-/* Đóng file, xóa file tạm, nhả khóa và đặt chỗ; gọi khi xong, hủy, LOGOUT hoặc mất kết nối. */
+/* Ghi audit lỗi rồi dọn; gọi khi hủy, LOGOUT hoặc mất kết nối giữa chừng. */
+void transfer_abort(Client *c);
+/* Đóng file, xóa file tạm, nhả khóa và đặt chỗ. */
 void transfer_cleanup(Client *c);
 #endif

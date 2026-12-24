@@ -129,9 +129,12 @@ class FileClient:
 
     def get_manifest(self, folder_id):
         """Đọc hết các trang manifest; trả [{id, path, kind, size}]."""
-        entries, args = [], {}
+        entries, args, total = [], {}, None
         while True:
             data = self.request('GET_MANIFEST', id=folder_id, **args)
+            if total is not None and data['total'] != total:
+                raise ServerError('CONFLICT')  # Cây vừa bị sửa giữa hai trang.
+            total = data['total']
             entries += data['entries']
             if data['next_cursor'] is None:
                 return entries

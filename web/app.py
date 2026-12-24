@@ -7,12 +7,14 @@ import queue
 import secrets
 import sys
 import threading
+import time
 from urllib.parse import quote
 
 from flask import Flask, Response, jsonify, request
 
 from tcp_client import FileClient, ServerError
 
+IDLE_SECONDS = 30 * 60  # Đóng phiên bỏ quên để trả kết nối cho server C (tối đa 30).
 DATA_CONNECTIONS = 2  # Truyền song song tối đa 2 file cho mỗi phiên web.
 HTTP_STATUS = {'BAD_REQUEST': 400, 'UNAUTHENTICATED': 401, 'FORBIDDEN': 403, 'NOT_FOUND': 404,
                'CONFLICT': 409, 'BUSY': 409, 'TOO_LARGE': 413}
@@ -28,6 +30,7 @@ class Session:
     """Một phiên web: 1 kết nối cho lệnh và 2 kết nối cho truyền file."""
 
     def __init__(self, username, password):
+        self.last_used = time.monotonic()
         self.lock = threading.Lock()
         self.data = queue.Queue()
         self.connections = []
@@ -52,10 +55,22 @@ class Session:
             client.close()
 
 
+def close_unused_sessions():
+    """Đóng phiên cũ của trình duyệt này và các phiên quá lâu không dùng, trừ khi đang truyền file."""
+    old_sid = request.cookies.get('sid')
+    now = time.monotonic()
+    for sid, session in list(sessions.items()):
+        busy = session.lock.locked() or session.data.qsize() < DATA_CONNECTIONS
+        if sid == old_sid or (now - session.last_used > IDLE_SECONDS and not busy):
+            sessions.pop(sid, None)
+            session.close()
+
+
 def current_session():
     session = sessions.get(request.cookies.get('sid'))
     if session is None:
         raise ServerError('UNAUTHENTICATED')
+    session.last_used = time.monotonic()
     return session
 
 
@@ -90,6 +105,7 @@ def register():
 @app.post('/api/login')
 def login():
     body = request.get_json()
+    close_unused_sessions()
     session = Session(body.get('username'), body.get('password'))
     sid = secrets.token_urlsafe(32)
     sessions[sid] = session
@@ -143,8 +159,18 @@ def upload():
         session.data.put(client)
 
 
+def stream_file(session, client):
+    """Trả từng khúc; xong, lỗi hay bị ngắt đều đưa kết nối về hàng đợi."""
+    try:
+        yield from client.download_chunks()
+    finally:
+        session.data.put(client)
+
+
 @app.get('/api/download/<int:file_id>')
 def download(file_id):
+    if request.method == 'HEAD':  # Flask tự nhận HEAD cho route GET nhưng không chạy generator.
+        return Response(status=405)
     session = current_session()
     client = session.data.get()
     try:
@@ -153,8 +179,7 @@ def download(file_id):
         session.data.put(client)
         raise
 
-    reply = Response(client.download_chunks(), mimetype='application/octet-stream')
-    reply.call_on_close(lambda: session.data.put(client))
+    reply = Response(stream_file(session, client), mimetype='application/octet-stream')
     reply.headers['Content-Length'] = info['size']
     reply.headers['Content-Disposition'] = "attachment; filename*=UTF-8''" + quote(info['name'])
     return reply

@@ -47,6 +47,15 @@ void transfer_cleanup(Client *c) {
     c->transfer = NULL;
 }
 
+/** @brief Bỏ dở lần truyền (mất kết nối, LOGOUT, CANCEL): ghi audit đúng tên thao tác rồi dọn. */
+void transfer_abort(Client *c) {
+    struct Transfer *t = c->transfer;
+    if (t == NULL) return;
+    if (t->is_upload) command_audit(c, "UPLOAD", 0, IO_ERROR);
+    else command_audit(c, "DOWNLOAD", t->resource_id, IO_ERROR);
+    transfer_cleanup(c);
+}
+
 /** @brief Đọc kích thước file (số nguyên >= 0) từ JSON; trả 1 nếu hợp lệ. */
 static int read_size(const cJSON *item, uint64_t *size) {
     if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > 9007199254740991.0)
@@ -258,6 +267,6 @@ Result handle_cancel(Client *c, const cJSON *args, cJSON **data) {
     (void)data;
     if (!c->authenticated) return UNAUTHENTICATED;
     if (c->transfer == NULL) return INVALID_STATE;
-    transfer_cleanup(c);
+    transfer_abort(c);
     return RESULT_OK;
 }

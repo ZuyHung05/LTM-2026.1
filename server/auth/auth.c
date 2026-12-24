@@ -119,7 +119,9 @@ static Result check_password(int64_t user_id, const char *password) {
         sqlite3_finalize(stmt);
         return (step == SQLITE_DONE) ? NOT_FOUND : IO_ERROR;
     }
-    int match = password_verify(password, strlen(password), sqlite3_column_blob(stmt, 0),
+    int match = -1;
+    if (sqlite3_column_bytes(stmt, 0) == SALT_LEN && sqlite3_column_bytes(stmt, 1) == HASH_LEN)
+        match = password_verify(password, strlen(password), sqlite3_column_blob(stmt, 0),
                                 sqlite3_column_blob(stmt, 1), sqlite3_column_int(stmt, 2));
     sqlite3_finalize(stmt);
     if (match < 0) return IO_ERROR;
