@@ -19,6 +19,7 @@
       <h1>File Server</h1>
       <span id="profile"></span>
       <button id="edit-profile">Đổi tên hiển thị</button>
+      <button id="change-password">Đổi mật khẩu</button>
       <button id="logout">Đăng xuất</button>
     </header>
     <nav>
@@ -62,6 +63,16 @@
     <button id="grant">Cấp quyền</button>
     <p><label><input type="checkbox" id="recursive" checked>Áp dụng cho cả thư mục con và file bên trong</label></p>
     <button id="close-share">Đóng</button>
+  </dialog>
+
+  <dialog id="password-dialog">
+    <h2>Đổi mật khẩu</h2>
+    <form id="password-form">
+      <p><input id="old-password" type="password" placeholder="Mật khẩu hiện tại" required></p>
+      <p><input id="new-password" type="password" placeholder="Mật khẩu mới (8 ký tự trở lên)" required></p>
+      <button type="submit">Lưu mật khẩu</button>
+      <button type="button" id="close-password">Hủy</button>
+    </form>
   </dialog>
   <p id="message" role="status"></p>
   <script src="app.js"></script>

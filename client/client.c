@@ -104,12 +104,21 @@ static int build_args(const char *cmd, char *rest, cJSON *args) {
         cJSON_AddStringToObject(args, strcmp(cmd, "MKDIR") == 0 ? "name" : "query", rest);
         return rest[0] != '\0';
     }
+    if (strcmp(cmd, "UPDATE_PROFILE") == 0) {
+        cJSON_AddStringToObject(args, "display_name", rest);
+        return 1;
+    }
 
     /* Các lệnh còn lại đều có ít nhất một tham số đứng đầu. */
     if (!take_token(&rest, a, sizeof(a))) return 0;
     if (strcmp(cmd, "REGISTER") == 0 || strcmp(cmd, "LOGIN") == 0) {
         cJSON_AddStringToObject(args, "username", a);
         cJSON_AddStringToObject(args, "password", rest);
+        return rest[0] != '\0';
+    }
+    if (strcmp(cmd, "CHANGE_PASSWORD") == 0) {
+        cJSON_AddStringToObject(args, "old_password", a);
+        cJSON_AddStringToObject(args, "new_password", rest);
         return rest[0] != '\0';
     }
     cJSON_AddNumberToObject(args, "id", atoll(a));

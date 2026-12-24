@@ -10,6 +10,7 @@ let path = [];          // các thư mục đã mở: [{id, name}]
 let nextCursor = null;  // trang tiếp theo của danh sách
 let clipboard = null;   // {cmd: 'COPY' | 'MOVE', item}
 let shareItem = null;
+let shareVisibility = 'PRIVATE';
 
 const ERRORS = {
   BAD_REQUEST: 'Dữ liệu không hợp lệ', UNAUTHENTICATED: 'Sai tài khoản hoặc chưa đăng nhập',
@@ -91,6 +92,23 @@ on('edit-profile', 'click', async () => {
   if (name === null) return;
   me = await send('UPDATE_PROFILE', {display_name: name});
   showProfile();
+});
+on('change-password', 'click', () => {
+  $('old-password').value = '';
+  $('new-password').value = '';
+  $('password-dialog').showModal();
+});
+on('close-password', 'click', () => $('password-dialog').close());
+on('password-form', 'submit', async e => {
+  e.preventDefault();
+  await send('CHANGE_PASSWORD', {
+    old_password: $('old-password').value,
+    new_password: $('new-password').value,
+  });
+  $('old-password').value = '';
+  $('new-password').value = '';
+  $('password-dialog').close();
+  showMessage('Đã đổi mật khẩu');
 });
 
 /* ---------- Danh sách file ---------- */
@@ -250,6 +268,7 @@ async function openShare(item) {
 
 async function loadAcl() {
   const acl = await send('GET_ACL', {id: shareItem.id});
+  shareVisibility = acl.visibility;
   $('visibility').value = acl.visibility;
   $('acl').replaceChildren(...acl.entries.map(entry => {
     const line = document.createElement('li');
@@ -265,11 +284,17 @@ async function changeAcl(cmd, args) {
 }
 
 on('save-visibility', 'click', () => changeAcl('SET_VISIBILITY', {visibility: $('visibility').value}));
-on('grant', 'click', () => changeAcl('GRANT', {
-  username: $('grant-user').value,
-  permissions: ($('perm-r').checked ? PERM_R : 0) + ($('perm-w').checked ? PERM_W : 0) +
-               ($('perm-x').checked ? PERM_X : 0),
-}));
+on('grant', 'click', async () => {
+  if (shareVisibility === 'PUBLIC' &&
+      !confirm('Mục này đang là Public. Cấp quyền riêng sẽ chuyển sang Shared và người ngoài không còn đọc được nữa. Tiếp tục?')) {
+    return;
+  }
+  await changeAcl('GRANT', {
+    username: $('grant-user').value,
+    permissions: ($('perm-r').checked ? PERM_R : 0) + ($('perm-w').checked ? PERM_W : 0) +
+                 ($('perm-x').checked ? PERM_X : 0),
+  });
+});
 on('close-share', 'click', () => { $('share').close(); return refresh(); });
 
 /* ---------- Tiến độ ---------- */
@@ -290,17 +315,22 @@ function addTransfer(name, total) {
   };
 }
 
-/* Chạy action cho từng phần tử, cùng lúc tối đa PARALLEL_FILES; trả số phần tử bị lỗi. */
+/* Chạy action cho từng phần tử, cùng lúc tối đa PARALLEL_FILES; trả danh sách lỗi {item, reason}. */
 async function runParallel(list, action) {
   const waiting = [...list];
-  let failed = 0;
+  const failures = [];
   async function worker() {
     while (waiting.length > 0) {
-      try { await action(waiting.shift()); } catch (error) { failed++; }
+      const item = waiting.shift();
+      try {
+        await action(item);
+      } catch (error) {
+        failures.push({item, reason: error.message});
+      }
     }
   }
   await Promise.all(Array.from({length: PARALLEL_FILES}, worker));
-  return failed;
+  return failures;
 }
 
 /* ---------- Upload ---------- */
@@ -326,9 +356,12 @@ function uploadFile(parentId, file) {
 
 on('files', 'change', async () => {
   const folder = currentFolder().id;
-  const failed = await runParallel($('files').files, file => uploadFile(folder, file));
+  const failures = await runParallel($('files').files, file => uploadFile(folder, file));
   $('files').value = '';
-  if (failed) showMessage(`${failed} file tải lên bị lỗi`);
+  if (failures.length > 0) {
+    const details = failures.map(f => `${f.item.name} (${f.reason})`).join('; ');
+    showMessage(`Tải lên lỗi ${failures.length} file: ${details}`);
+  }
   await refresh();
 });
 
@@ -351,14 +384,26 @@ on('upload-folder', 'click', async () => {
     throw new Error('Thư mục quá lớn: tối đa 5000 mục và 64 tầng');
   }
   const manifest = entries.map(({path, kind}) => ({path, kind}));
-  const {folder_ids} = await callApi('POST', '/api/manifest',
-                                     {parent_id: currentFolder().id, entries: manifest});
+  let folder_ids;
+  try {
+    ({folder_ids} = await callApi('POST', '/api/manifest',
+                                   {parent_id: currentFolder().id, entries: manifest}));
+  } catch (error) {
+    if (error.code === 'CONFLICT') {
+      throw new Error(`Thư mục "${folder.name}" đã tồn tại (có thể do lần tải dở trước). Hãy xóa thư mục đó trước rồi tải lên lại.`);
+    }
+    throw error;
+  }
   entries.forEach((entry, i) => { entry.folderId = folder_ids[i]; });
   const files = entries.filter(entry => entry.kind === 'FILE');
-  const failed = await runParallel(files, async entry =>
+  const failures = await runParallel(files, async entry =>
     uploadFile(entry.folderId, await entry.handle.getFile()));
-  showMessage(failed ? `Thư mục chưa đủ: ${failed}/${files.length} file lỗi`
-                     : `Đã tải lên thư mục "${folder.name}" (${files.length} file)`);
+  if (failures.length > 0) {
+    const details = failures.map(f => `${f.item.path}: ${f.reason}`).join('; ');
+    showMessage(`Thư mục "${folder.name}" chưa đủ (${failures.length}/${files.length} file lỗi): ${details}`);
+  } else {
+    showMessage(`Đã tải lên thư mục "${folder.name}" (${files.length} file)`);
+  }
   await refresh();
 });
 
@@ -412,8 +457,12 @@ async function downloadFolder(item) {
     if (entry.kind === 'DIR') folders[entry.path] = await parent.getDirectoryHandle(name, {create: true});
     else files.push({...entry, name, parent});
   }
-  const failed = await runParallel(files, async file =>
+  const failures = await runParallel(files, async file =>
     saveFile(file.id, file.name, file.size, await file.parent.getFileHandle(file.name, {create: true})));
-  showMessage(failed ? `Thư mục chưa đủ: ${failed}/${files.length} file lỗi`
-                     : `Đã tải về thư mục "${item.name}" (${files.length} file)`);
+  if (failures.length > 0) {
+    const details = failures.map(f => `${f.item.path}: ${f.reason}`).join('; ');
+    showMessage(`Tải về "${item.name}" chưa đủ (${failures.length}/${files.length} file lỗi): ${details}`);
+  } else {
+    showMessage(`Đã tải về thư mục "${item.name}" (${files.length} file)`);
+  }
 }
