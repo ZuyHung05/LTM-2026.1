@@ -162,8 +162,8 @@ static Result publish_tree(Client *c, int64_t *created_id) {
     if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
     const char *sql = "INSERT INTO resources(owner_id,parent_id,name,kind,visibility,size,storage_key,sha256) "
                       "VALUES(?,?,?,?,'PRIVATE',?,?,?)";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return IO_ERROR;
     }

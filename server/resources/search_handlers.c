@@ -77,9 +77,8 @@ static Result search_visit(const Resource *item, void *opaque) {
     }
 
     /* Tra cứu username của chủ sở hữu để trả kèm kết quả tìm kiếm. */
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "SELECT username FROM users WHERE id=?", -1,
-                           &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare("SELECT username FROM users WHERE id=?");
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, item->owner_id);

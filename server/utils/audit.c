@@ -24,8 +24,8 @@ Result audit_log(int64_t user_id, const char *action, int64_t resource_id, const
 
     const char *sql =
         "INSERT INTO audit_logs(user_id, action, resource_id, result, detail) VALUES(?, ?, ?, ?, ?)";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
 

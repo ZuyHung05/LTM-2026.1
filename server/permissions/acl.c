@@ -53,9 +53,9 @@ static Result check_one(int64_t user, const Resource *res, int need) {
     }
 
     /* SHARED: đọc cột permissions trong bảng `acl`. */
-    sqlite3_stmt *stmt = NULL;
     const char *sql = "SELECT permissions FROM acl WHERE resource_id = ? AND user_id = ?";
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, res->id);

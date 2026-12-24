@@ -16,8 +16,8 @@ Result auth_profile(int64_t user_id, Profile *out) {
                       "FROM users u "
                       "JOIN resources r ON r.owner_id = u.id AND r.parent_id IS NULL "
                       "WHERE u.id = ?";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, user_id);
@@ -61,8 +61,8 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     /* 1. Thêm user vào bảng `users`. */
     const char *sql_user =
         "INSERT INTO users(username, salt, password_hash, iterations) VALUES(?, ?, ?, ?)";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql_user, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql_user);
+    if (stmt == NULL) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return IO_ERROR;
     }
@@ -71,24 +71,23 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     sqlite3_bind_blob(stmt, 3, hash, HASH_LEN, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 4, HASH_ITERATIONS);
 
-    int step = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    if (step != SQLITE_DONE) {
-        int dup = (sqlite3_errcode(db) == SQLITE_CONSTRAINT);
+    Result r = db_finish_write(stmt);
+    if (r != RESULT_OK) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        return dup ? CONFLICT : IO_ERROR;
+        return r;
     }
     int64_t user_id = sqlite3_last_insert_rowid(db);
 
     /* 2. Tạo thư mục gốc 'root' (parent_id = NULL) cho user mới. */
     const char *sql_root = "INSERT INTO resources(owner_id, parent_id, name, kind, visibility) "
                            "VALUES(?, NULL, 'root', 'DIR', 'PRIVATE')";
-    if (sqlite3_prepare_v2(db, sql_root, -1, &stmt, NULL) != SQLITE_OK) {
+    stmt = db_prepare(sql_root);
+    if (stmt == NULL) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, user_id);
-    step = sqlite3_step(stmt);
+    int step = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (step != SQLITE_DONE) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
@@ -161,8 +160,8 @@ Result auth_login(const char *username, const char *password, Profile *out) {
  */
 Result auth_update_profile(int64_t user_id, const char *display_name, Profile *out) {
     const char *sql = "UPDATE users SET display_name = ? WHERE id = ?";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_text(stmt, 1, display_name, -1, SQLITE_TRANSIENT);

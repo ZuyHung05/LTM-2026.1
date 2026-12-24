@@ -73,8 +73,8 @@ Result resource_get(int64_t id, Resource *out) {
     const char *sql =
         "SELECT id, owner_id, parent_id, name, kind, visibility, size, storage_key, sha256 "
         "FROM resources WHERE id = ?";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, id);
@@ -112,8 +112,8 @@ Result resource_list(int64_t parent_id, int64_t after_id, int limit, ResourceVis
     const char *sql =
         "SELECT id, owner_id, parent_id, name, kind, visibility, size, storage_key, sha256 "
         "FROM resources WHERE parent_id = ? AND id > ? ORDER BY id LIMIT ?";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, parent_id);
@@ -217,9 +217,8 @@ Result resource_reserve_name(int64_t parent_id, const char *name, int client_id)
     if (r != RESULT_OK) return r;
     if (parent.kind != RESOURCE_DIR) return BAD_REQUEST;
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "SELECT 1 FROM resources WHERE parent_id = ? AND name = ?",
-                           -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare("SELECT 1 FROM resources WHERE parent_id = ? AND name = ?");
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, parent_id);
@@ -252,8 +251,8 @@ Result resource_commit_upload(const UploadCommit *in, int64_t *resource_id) {
     const char *sql =
         "INSERT INTO resources(owner_id, parent_id, name, kind, visibility, size, storage_key, sha256) "
         "VALUES(?, ?, ?, 'FILE', 'PRIVATE', ?, ?, ?)";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, in->owner_id);
@@ -263,13 +262,11 @@ Result resource_commit_upload(const UploadCommit *in, int64_t *resource_id) {
     sqlite3_bind_text(stmt, 5, in->storage_key, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, in->sha256, -1, SQLITE_TRANSIENT);
 
-    int step = sqlite3_step(stmt);
-    Result r = (step == SQLITE_DONE) ? RESULT_OK : (step == SQLITE_CONSTRAINT) ? CONFLICT : IO_ERROR;
+    Result r = db_finish_write(stmt);
     if (r == RESULT_OK) {
         *resource_id = sqlite3_last_insert_rowid(db_handle());
         reservation_release(in->parent_id, in->name, in->client_id);
     }
-    sqlite3_finalize(stmt);
     return r;
 }
 
@@ -350,9 +347,8 @@ Result resource_delete(int64_t id) {
 
     /* Nếu là thư mục -> kiểm tra phải rỗng mới cho xóa. */
     if (res.kind == RESOURCE_DIR) {
-        sqlite3_stmt *chk = NULL;
-        if (sqlite3_prepare_v2(db_handle(), "SELECT 1 FROM resources WHERE parent_id = ? LIMIT 1",
-                               -1, &chk, NULL) != SQLITE_OK) {
+        sqlite3_stmt *chk = db_prepare("SELECT 1 FROM resources WHERE parent_id = ? LIMIT 1");
+        if (chk == NULL) {
             return IO_ERROR;
         }
         sqlite3_bind_int64(chk, 1, id);
@@ -363,9 +359,8 @@ Result resource_delete(int64_t id) {
     }
 
     /* Xóa dòng metadata trong bảng `resources`. */
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "DELETE FROM resources WHERE id = ?", -1, &stmt, NULL) !=
-        SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare("DELETE FROM resources WHERE id = ?");
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, id);
@@ -400,8 +395,8 @@ Result resource_delete_tree(const TreeSnapshot *tree) {
     sqlite3 *db = db_handle();
     if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, "DELETE FROM resources WHERE id=?", -1, &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare("DELETE FROM resources WHERE id=?");
+    if (stmt == NULL) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return IO_ERROR;
     }
