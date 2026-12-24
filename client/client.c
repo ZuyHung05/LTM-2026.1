@@ -20,8 +20,12 @@
 #define LINE_SIZE 1024
 
 /**
- * @brief Gửi đủ `len` byte vì `send()` có thể gửi thiếu.
- * @return 0 nếu gửi đủ; -1 nếu lỗi socket.
+ * @brief Gửi đủ `len` byte vì `send()` trên TCP có thể chỉ gửi một phần.
+ *
+ * @param[in] fd    Socket TCP đã kết nối tới server.
+ * @param[in] data  Bộ đệm dữ liệu nguồn cần gửi.
+ * @param[in] len   Số byte cần gửi đủ.
+ * @return 0 nếu gửi đủ; -1 nếu gặp lỗi socket hoặc kết nối đóng.
  */
 static int send_all(int fd, const void *data, size_t len) {
     const char *p = data;
@@ -37,6 +41,10 @@ static int send_all(int fd, const void *data, size_t len) {
 
 /**
  * @brief Nhận đủ `len` byte vì TCP là dòng byte, `recv()` có thể trả thiếu.
+ *
+ * @param[in]  fd    Socket TCP đã kết nối tới server.
+ * @param[out] data  Bộ đệm nhận dữ liệu (thuộc caller, đủ `len` byte).
+ * @param[in]  len   Số byte cần nhận đủ.
  * @return 0 nếu nhận đủ; -1 nếu lỗi hoặc server đóng kết nối.
  */
 static int recv_all(int fd, void *data, size_t len) {
@@ -52,8 +60,12 @@ static int recv_all(int fd, void *data, size_t len) {
 }
 
 /**
- * @brief Tách từ tiếp theo theo dấu cách, dời `*s` tới sau từ đó.
- * @return 1 nếu có từ; 0 nếu hết chuỗi hoặc từ quá dài.
+ * @brief Tách từ tiếp theo theo dấu cách, đồng thời dời `*s` tới ngay sau từ đó.
+ *
+ * @param[in,out] s    Con trỏ chuỗi đầu vào (được cập nhật trỏ tới phần còn lại).
+ * @param[out]    out  Bộ đệm nhận từ tách được (thuộc caller).
+ * @param[in]     cap  Kích thước bộ đệm `out` tính theo byte.
+ * @return 1 nếu tách được một từ hợp lệ; 0 nếu hết chuỗi hoặc từ dài quá `cap - 1`.
  */
 static int take_token(char **s, char *out, size_t cap) {
     while (**s == ' ') (*s)++;
@@ -126,7 +138,15 @@ static int build_args(const char *cmd, char *rest, cJSON *args) {
     return 0;
 }
 
-/** @brief Gửi một frame: 5 byte header (type + độ dài big-endian) rồi tới payload. */
+/**
+ * @brief Gửi một frame TLP gồm 5 byte header (type + độ dài big-endian) và `len` byte payload.
+ *
+ * @param[in] fd       Socket TCP đã kết nối.
+ * @param[in] type     Loại frame TLP (`REQUEST..FILE_END`).
+ * @param[in] payload  Vùng dữ liệu cần gửi (có thể NULL nếu `len == 0`).
+ * @param[in] len      Số byte payload.
+ * @return 0 nếu gửi đủ cả header và payload; -1 nếu lỗi socket.
+ */
 static int send_frame(int fd, uint8_t type, const void *payload, uint32_t len) {
     uint8_t header[HEADER_SIZE];
     frame_header(header, type, len);
@@ -134,10 +154,12 @@ static int send_frame(int fd, uint8_t type, const void *payload, uint32_t len) {
 }
 
 /**
- * @brief Nhận một frame vào `buf` và thêm '\0' ở cuối.
+ * @brief Nhận một frame TLP vào `buf` và tự động gắn ký tự kết thúc `'\0'` ở cuối.
  *
- * @param[out] buf  Bộ đệm ít nhất DATA_MAX + 1 byte.
- * @return Loại frame; -1 nếu mất kết nối hoặc frame sai.
+ * @param[in]  fd   Socket TCP đã kết nối.
+ * @param[out] buf  Bộ đệm nhận payload ít nhất `DATA_MAX + 1` byte (thuộc caller).
+ * @param[out] len  Nhận số byte payload của frame (thuộc caller).
+ * @return Loại frame (`1..4`) nếu nhận đủ; -1 nếu mất kết nối hoặc độ dài vượt `DATA_MAX`.
  */
 static int recv_frame(int fd, char *buf, uint32_t *len) {
     uint8_t header[HEADER_SIZE];
@@ -150,11 +172,13 @@ static int recv_frame(int fd, char *buf, uint32_t *len) {
 }
 
 /**
- * @brief Gửi REQUEST `{cmd,args}` rồi chờ và in đúng một RESPONSE.
+ * @brief Gửi REQUEST `{cmd, args}`, chờ nhận, in ra stdout và parse đúng một RESPONSE.
  *
- * @param[in]  args   Object JSON tham số (hàm nhận ownership).
- * @param[out] reply  Nhận JSON trả lời; caller gọi cJSON_Delete().
- * @return 0 nếu xong; -1 nếu mất kết nối.
+ * @param[in]  fd     Socket TCP đã kết nối.
+ * @param[in]  cmd    Tên lệnh giao thức.
+ * @param[in]  args   Object JSON tham số (hàm tiếp nhận ownership và tự giải phóng).
+ * @param[out] reply  Nhận đối tượng JSON trả lời đã parse (caller gọi `cJSON_Delete()`).
+ * @return 0 nếu gửi và nhận RESPONSE xong; -1 nếu lỗi cấp phát hoặc mất kết nối.
  */
 static int send_request(int fd, const char *cmd, cJSON *args, cJSON **reply) {
     cJSON *body = cJSON_CreateObject();
@@ -174,12 +198,22 @@ static int send_request(int fd, const char *cmd, cJSON *args, cJSON **reply) {
     return 0;
 }
 
-/** @brief Kiểm tra trường `ok` của RESPONSE. */
+/**
+ * @brief Kiểm tra trường `ok` trong đối tượng JSON RESPONSE có mang giá trị `true` không.
+ *
+ * @param[in] reply  Đối tượng JSON phản hồi (có thể NULL).
+ * @return 1 nếu `ok == true`; 0 trong các trường hợp còn lại.
+ */
 static int is_ok(const cJSON *reply) {
     return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(reply, "ok"));
 }
 
-/** @brief In tiến độ trên cùng một dòng, mỗi 64 MiB một lần và khi xong. */
+/**
+ * @brief In tiến độ truyền file trên cùng một dòng, mỗi 64 MiB một lần và khi hoàn tất.
+ *
+ * @param[in] done   Số byte đã truyền xong.
+ * @param[in] total  Tổng kích thước tệp tính theo byte.
+ */
 static void show_progress(uint64_t done, uint64_t total) {
     if (done % (64u * 1024 * 1024) != 0 && done != total) return;
     printf("\r%llu / %llu byte", (unsigned long long)done, (unsigned long long)total);
@@ -187,7 +221,14 @@ static void show_progress(uint64_t done, uint64_t total) {
     fflush(stdout);
 }
 
-/** @brief Kết thúc SHA-256 và ghi FILE_END `{size, sha256}` vào `json`. */
+/**
+ * @brief Kết thúc phép băm SHA-256 và đóng gói JSON `FILE_END {size, sha256}` vào `json`.
+ *
+ * @param[in,out] hash  Ngữ cảnh SHA-256 của OpenSSL đã cập nhật đủ dữ liệu.
+ * @param[in]     size  Tổng số byte đã băm.
+ * @param[out]    json  Bộ đệm nhận chuỗi JSON kết quả (thuộc caller).
+ * @param[in]     cap   Kích thước bộ đệm `json` tính theo byte.
+ */
 static void make_file_end(EVP_MD_CTX *hash, uint64_t size, char *json, size_t cap) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
@@ -198,8 +239,11 @@ static void make_file_end(EVP_MD_CTX *hash, uint64_t size, char *json, size_t ca
 }
 
 /**
- * @brief Lệnh UPLOAD <đường dẫn>: gửi file vào thư mục hiện tại theo từng khúc 64 KiB.
- * @return 0 nếu còn dùng tiếp được kết nối; -1 nếu mất kết nối.
+ * @brief Xử lý lệnh `UPLOAD <đường dẫn>`: gửi tệp vào thư mục hiện tại theo từng khúc 64 KiB.
+ *
+ * @param[in] fd    Socket TCP đã kết nối tới server.
+ * @param[in] path  Đường dẫn tệp cục bộ cần tải lên.
+ * @return 0 nếu kết nối còn dùng tiếp được; -1 nếu mất kết nối giữa chừng.
  */
 static int upload_file(int fd, const char *path) {
     /* 1. Mở file, lấy kích thước và tên (phần sau dấu '/' cuối). */
@@ -250,8 +294,12 @@ static int upload_file(int fd, const char *path) {
 }
 
 /**
- * @brief Lệnh DOWNLOAD <id> <đường dẫn>: nhận vào "<đường dẫn>.part", đúng hash mới đổi tên.
- * @return 0 nếu còn dùng tiếp được kết nối; -1 nếu mất kết nối.
+ * @brief Xử lý lệnh `DOWNLOAD <id> <đường dẫn>`: ghi vào tệp tạm `.part`, khớp SHA-256 mới đổi tên.
+ *
+ * @param[in] fd    Socket TCP đã kết nối tới server.
+ * @param[in] id    ID tài nguyên tệp trên server cần tải về.
+ * @param[in] path  Đường dẫn lưu tệp đích trên máy client.
+ * @return 0 nếu kết nối còn dùng tiếp được; -1 nếu mất kết nối giữa chừng.
  */
 static int download_file(int fd, int64_t id, const char *path) {
     char part[LINE_SIZE + 8];
@@ -302,8 +350,10 @@ static int download_file(int fd, int64_t id, const char *path) {
 }
 
 /**
- * @brief Đổi chuỗi cổng thành số trong khoảng 1..65535.
- * @return Số cổng nếu hợp lệ; -1 nếu rỗng, có ký tự thừa hoặc ngoài khoảng.
+ * @brief Chuyển chuỗi cổng TCP thành số nguyên hợp lệ trong khoảng `1..65535`.
+ *
+ * @param[in] text  Chuỗi số cổng từ dòng lệnh.
+ * @return Số cổng (`1..65535`) nếu hợp lệ; -1 nếu rỗng, có ký tự thừa hoặc ngoài khoảng.
  */
 static int parse_port(const char *text) {
     char *end = NULL;
@@ -313,8 +363,11 @@ static int parse_port(const char *text) {
 }
 
 /**
- * @brief Kết nối tới server rồi lặp: đọc một dòng lệnh, gửi, in kết quả.
- * @return 0 khi gõ QUIT hoặc Ctrl+D; 1 nếu sai tham số hoặc mất kết nối.
+ * @brief Điểm vào client dòng lệnh: kết nối tới server rồi lặp đọc lệnh, gửi và in kết quả.
+ *
+ * @param[in] argc  Số lượng tham số dòng lệnh (yêu cầu bằng 3: IP và Port).
+ * @param[in] argv  Mảng chuỗi tham số dòng lệnh.
+ * @return 0 khi thoát bằng `QUIT` hoặc EOF; 1 nếu sai tham số, không kết nối được hoặc mất kết nối.
  */
 int main(int argc, char **argv) {
     struct sockaddr_in addr;

@@ -6,17 +6,12 @@
 #define BUFFER_CAP 131072u
 #define MAX_LOGIN_FAILURES 5
 typedef struct Client {
-    // Quản lý kết nối
-    int fd; //
-    // Quản lý Session
+    int fd;
     int authenticated;
     int login_failures;
     int64_t user_id, cwd_id, root_id;
-    // Quản lý truyền nhận dữ liệu
     uint8_t recv_buf[BUFFER_CAP], send_buf[BUFFER_CAP];
     size_t recv_len, send_len, send_offset;
-
-    // Quản lý file
     struct Transfer *transfer;
     struct CopyJob *copy_job;
     int64_t copy_source_id;

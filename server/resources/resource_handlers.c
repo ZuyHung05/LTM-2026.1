@@ -46,12 +46,26 @@ Result resource_permissions(int64_t user_id, const Resource *item, int *permissi
     return RESULT_OK;
 }
 
+/**
+ * @brief Đổi enum `Visibility` sang chuỗi tên chuẩn ("PRIVATE", "SHARED", "PUBLIC").
+ *
+ * @param[in] v  Giá trị chế độ hiển thị của tài nguyên.
+ * @return Chuỗi hằng tĩnh tương ứng (không cần giải phóng).
+ */
 const char *visibility_name(Visibility v) {
     if (v == PUBLIC) return "PUBLIC";
     if (v == SHARED) return "SHARED";
     return "PRIVATE";
 }
 
+/**
+ * @brief Chuyển metadata `Resource` cùng quyền hiệu lực sang object JSON chuẩn cho LIST/SEARCH.
+ *
+ * @param[in] item         Metadata tài nguyên cần xuất JSON.
+ * @param[in] permissions  Bitmask quyền hiệu lực (0..7) của người dùng hiện tại.
+ * @return Con trỏ `cJSON*` mới cấp phát (caller chịu trách nhiệm gắn vào cha hoặc `cJSON_Delete`),
+ *         hoặc NULL nếu thiếu bộ nhớ.
+ */
 cJSON *resource_json(const Resource *item, int permissions) {
     cJSON *obj = cJSON_CreateObject();
     if (obj == NULL) return NULL;
@@ -119,6 +133,18 @@ static Result check_tree_free(int64_t id) {
     return busy ? BUSY : RESULT_OK;
 }
 
+/**
+ * @brief Kiểm tra các điều kiện chung trước khi sửa/xóa/di chuyển một tài nguyên.
+ *
+ * Gồm: tồn tại trong DB, không phải thư mục root, có quyền `action` trên đích, có `ACTION_CREATE`
+ * (`w+x`) trên thư mục cha, và cây không đang bị giữ khóa/đặt chỗ.
+ *
+ * @param[in]  c       Kết nối client đã đăng nhập.
+ * @param[in]  id      ID tài nguyên cần thao tác.
+ * @param[in]  action  Hành động kiểm tra (`ACTION_RENAME`, `ACTION_DELETE`, `ACTION_MOVE`).
+ * @param[out] out     Struct nhận metadata tài nguyên đã đọc (thuộc caller).
+ * @return RESULT_OK nếu đủ điều kiện; NOT_FOUND, FORBIDDEN, BUSY hoặc IO_ERROR.
+ */
 static Result check_can_modify(Client *c, int64_t id, Action action, Resource *out) {
     Result r = resource_get(id, out);
     if (r != RESULT_OK) return r;
@@ -193,7 +219,7 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
  * @brief Xử lý lệnh LIST liệt kê các mục con của `parent_id` (mặc định `c->cwd_id`).
  *
  * @param[in]  c     Kết nối client đã đăng nhập.
- * @param[in]  args  JSON chứa `parent_id?`, `limit?` (1..50), `after_id?` (>= 0).
+ * @param[in]  args  JSON chứa `parent_id?`, `limit?` (mặc định và tối đa 20), `after_id?` (>= 0).
  * @param[out] data  Nhận `{items, next_after_id}` (caller giải phóng).
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN hoặc IO_ERROR.
  */
@@ -291,12 +317,13 @@ Result handle_mkdir(Client *c, const cJSON *args, cJSON **data) {
 /**
  * @brief Xử lý lệnh RENAME đổi tên file hoặc thư mục trong SQLite.
  *
- * Cấm đổi tên root, chặn khi đang bị khóa/đặt chỗ và kiểm quyền toàn cây với thư mục.
+ * Cấm đổi tên root, yêu cầu quyền sở hữu + `w+x` ở cha và chặn khi cây đang bị khóa/đặt chỗ
+ * (không chụp hay kiểm quyền toàn cây con).
  *
  * @param[in]  c     Kết nối client đã đăng nhập.
  * @param[in]  args  JSON chứa `id` và `name` mới.
  * @param[out] data  Nhận `{id, name}` (caller giải phóng).
- * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY, CONFLICT, TOO_LARGE hoặc IO_ERROR.
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY, CONFLICT hoặc IO_ERROR.
  */
 Result handle_rename(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) {
@@ -343,7 +370,8 @@ Result handle_rename(Client *c, const cJSON *args, cJSON **data) {
  * @brief Xử lý lệnh DELETE xóa file hoặc xóa đệ quy cả cây thư mục.
  *
  * Kiểm quyền và trạng thái bận trên toàn bộ cây trước khi xóa metadata trong 1 transaction,
- * sau đó xóa blob vật lý và đưa `cwd_id` của các kết nối đang ở trong cây về `root_id`.
+ * sau đó xóa blob vật lý (lỗi `unlink` sau COMMIT chỉ ghi cảnh báo stderr, vẫn trả `RESULT_OK`)
+ * và đưa `cwd_id` của các kết nối đang ở trong cây về `root_id`.
  *
  * @param[in]  c     Kết nối client đã đăng nhập.
  * @param[in]  args  JSON chứa `id` tài nguyên cần xóa.

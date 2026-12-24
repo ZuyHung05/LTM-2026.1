@@ -382,11 +382,12 @@ Result resource_delete(int64_t id) {
  * @brief Xóa toàn bộ cây trong `tree`: xóa metadata con trước cha trong 1 transaction rồi unlink blob.
  *
  * Caller phải kiểm tra quyền và trạng thái bận của toàn bộ cây trước khi gọi.
- * Nếu SQLite đã COMMIT nhưng có blob xóa lỗi, vẫn tiếp tục dọn các blob còn lại rồi trả `IO_ERROR`.
+ * Sau khi SQLite đã COMMIT, nếu `unlink` một blob lỗi sẽ in cảnh báo ra stderr, tiếp tục xóa
+ * các blob còn lại và vẫn trả `RESULT_OK`.
  *
  * @param[in] tree  Snapshot cây cha-trước-con (phần tử 0 không được là root).
- * @return RESULT_OK nếu xóa sạch metadata và blob; FORBIDDEN nếu snapshot không hợp lệ/là root;
- *         IO_ERROR nếu transaction lỗi (đã ROLLBACK) hoặc unlink blob thất bại sau COMMIT.
+ * @return RESULT_OK khi transaction xóa metadata đã COMMIT; FORBIDDEN nếu snapshot không hợp lệ/là root;
+ *         IO_ERROR nếu transaction SQLite lỗi (đã ROLLBACK).
  */
 Result resource_delete_tree(const TreeSnapshot *tree) {
     if (tree == NULL || tree->count < 1 || tree->entries[0].resource.parent_id == 0) {

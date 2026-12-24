@@ -12,7 +12,14 @@
 #define PATH_CAP 4096
 #define PAGE_BYTES 14000 /* Nhỏ hơn CONTROL_MAX để cả trang vừa trong một frame. */
 
-/** @brief Tìm thư mục con theo tên; trả NOT_FOUND nếu không có. */
+/**
+ * @brief Tìm thư mục con theo tên trong `parent_id` trên SQLite.
+ *
+ * @param[in]  parent_id  ID thư mục cha cần tìm bên trong.
+ * @param[in]  name       Tên thư mục con cần tra cứu.
+ * @param[out] id         Con trỏ nhận ID thư mục tìm thấy (thuộc caller).
+ * @return RESULT_OK nếu thấy; NOT_FOUND nếu không tồn tại; IO_ERROR nếu lỗi SQLite.
+ */
 static Result find_folder(int64_t parent_id, const char *name, int64_t *id) {
     sqlite3_stmt *stmt =
         db_prepare("SELECT id FROM resources WHERE parent_id = ? AND name = ? AND kind = 'DIR'");
@@ -27,11 +34,12 @@ static Result find_folder(int64_t parent_id, const char *name, int64_t *id) {
 }
 
 /**
- * @brief Đi theo đường dẫn "a/b/ten" từ `*folder_id`; dừng ở thư mục chứa mục cuối.
+ * @brief Đi theo đường dẫn `"a/b/ten"` từ `*folder_id` và dừng ở thư mục cha của mục cuối.
  *
- * @param[in,out] path       Bản sao đường dẫn; hàm thay dấu '/' bằng '\0'.
- * @param[in,out] folder_id  Vào là thư mục gốc, ra là thư mục cha của mục cuối.
- * @param[out]    name       Trỏ tới tên mục cuối trong `path`.
+ * @param[in,out] path       Bản sao đường dẫn; hàm thay dấu `'/'` bằng `'\0'`.
+ * @param[in,out] folder_id  Vào là ID thư mục gốc, ra là ID thư mục cha chứa mục cuối.
+ * @param[out]    name       Nhận con trỏ trỏ tới phần tên mục cuối trong `path`.
+ * @return RESULT_OK nếu hợp lệ; NOT_FOUND nếu thiếu thư mục trung gian; BAD_REQUEST nếu tên cuối sai; IO_ERROR.
  */
 static Result walk_path(char *path, int64_t *folder_id, char **name) {
     char *slash;
@@ -45,7 +53,15 @@ static Result walk_path(char *path, int64_t *folder_id, char **name) {
     return resource_valid_name(path) ? RESULT_OK : BAD_REQUEST;
 }
 
-/** @brief Xử lý một mục manifest: DIR thì tạo thư mục, FILE thì chỉ tìm thư mục cha. */
+/**
+ * @brief Xử lý một mục manifest: `DIR` thì tạo thư mục mới, `FILE` thì trả ID thư mục cha để upload.
+ *
+ * @param[in]  c          Kết nối client đã đăng nhập.
+ * @param[in]  root_id    ID thư mục đích gốc của lệnh `MANIFEST_PAGE`.
+ * @param[in]  entry      Object JSON `{path, kind}`.
+ * @param[out] folder_id  Nhận ID thư mục vừa tạo (với DIR) hoặc ID thư mục cha (với FILE).
+ * @return RESULT_OK, BAD_REQUEST, NOT_FOUND, FORBIDDEN, CONFLICT, BUSY hoặc IO_ERROR.
+ */
 static Result add_entry(Client *c, int64_t root_id, const cJSON *entry, int64_t *folder_id) {
     const cJSON *path = cJSON_GetObjectItemCaseSensitive(entry, "path");
     const cJSON *kind = cJSON_GetObjectItemCaseSensitive(entry, "kind");
@@ -72,10 +88,14 @@ static Result add_entry(Client *c, int64_t root_id, const cJSON *entry, int64_t 
 }
 
 /**
- * @brief Xử lý MANIFEST_PAGE {parent_id, entries:[{path, kind}]}, cha phải đứng trước con.
+ * @brief Xử lý `MANIFEST_PAGE {parent_id, entries:[{path, kind}]}` trong một transaction SQLite.
  *
- * @param[out] data  `{folder_ids:[...]}` cùng thứ tự với entries: với DIR là ID thư mục vừa tạo,
- *                   với FILE là ID thư mục để client gọi UPLOAD_BEGIN.
+ * Các mục cha phải đứng trước con; nếu một mục lỗi thì rollback cả trang.
+ *
+ * @param[in]  c     Kết nối client đã đăng nhập.
+ * @param[in]  args  JSON chứa `parent_id` và mảng `entries`.
+ * @param[out] data  Nhận `{folder_ids:[...]}` tương ứng từng mục (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, CONFLICT, BUSY hoặc IO_ERROR.
  */
 Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
@@ -103,7 +123,14 @@ Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
     return r;
 }
 
-/** @brief Ghép đường dẫn "goc/a/b" của một mục trong snapshot; trả 0 nếu quá dài. */
+/**
+ * @brief Ghép đường dẫn tương đối `"goc/a/b"` cho mục thứ `index` trong `TreeSnapshot`.
+ *
+ * @param[in]  tree   Snapshot cây đã chụp theo thứ tự cha trước con.
+ * @param[in]  index  Chỉ số mục cần dựng đường dẫn trong `tree->entries`.
+ * @param[out] out    Bộ đệm `PATH_CAP` byte nhận đường dẫn kết quả (thuộc caller).
+ * @return 1 nếu dựng thành công; 0 nếu đường dẫn vượt quá `PATH_CAP`.
+ */
 static int entry_path(const TreeSnapshot *tree, int index, char out[PATH_CAP]) {
     const TreeEntry *entry = &tree->entries[index];
     out[0] = '\0';
@@ -117,7 +144,17 @@ static int entry_path(const TreeSnapshot *tree, int index, char out[PATH_CAP]) {
     return 1;
 }
 
-/** @brief Thêm các mục từ `index` vào trang cho tới khi đầy; trả vị trí mục tiếp theo. */
+/**
+ * @brief Đưa từng mục từ `*index` vào mảng `entries` cho tới khi gần chạm ngưỡng `PAGE_BYTES`.
+ *
+ * Kiểm quyền `acl_can()` cho từng mục; nếu thiếu quyền trả lỗi ngay thay vì bỏ sót âm thầm.
+ *
+ * @param[in]     c        Kết nối client yêu cầu manifest.
+ * @param[in]     tree     Snapshot cây cần duyệt.
+ * @param[in,out] index    Vị trí bắt đầu; được tăng tới vị trí đầu tiên chưa đưa vào trang.
+ * @param[in,out] entries  Mảng JSON nhận các đối tượng `{id, path, kind, size}`.
+ * @return RESULT_OK khi xong trang; FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
+ */
 static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *entries) {
     size_t used = 0;
     char path[PATH_CAP];
@@ -141,9 +178,12 @@ static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *
 }
 
 /**
- * @brief Xử lý GET_MANIFEST {id, cursor?}: duyệt DFS cây và trả một trang.
+ * @brief Xử lý `GET_MANIFEST {id, cursor?}`: chụp cây DFS và trả một trang kèm `total`.
  *
- * @param[out] data  `{entries:[{id, path, kind, size}], total, next_cursor}`; null khi hết.
+ * @param[in]  c     Kết nối client đã đăng nhập.
+ * @param[in]  args  JSON chứa `id` gốc cây và `cursor?` (0..`TREE_MAX`).
+ * @param[out] data  Nhận `{entries:[{id, path, kind, size}], total, next_cursor}` (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
  */
 Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;

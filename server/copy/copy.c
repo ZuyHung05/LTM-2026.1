@@ -23,7 +23,7 @@ struct CopyJob {
 };
 
 /**
- * @brief Dọn sạch toàn bộ tài nguyên của `c->copy_job` (file, SHA, temp, blob chưa publish, lock, đặt chỗ).
+ * @brief Dọn sạch toàn bộ tài nguyên của `c->copy_job` (file, temp, blob chưa publish, lock, đặt chỗ).
  *
  * An toàn khi gọi nếu `c == NULL` hoặc `c->copy_job == NULL`; đặt `c->copy_job = NULL` sau khi giải phóng.
  *
@@ -51,6 +51,16 @@ void copy_cleanup(Client *c) {
     c->copy_job = NULL;
 }
 
+/**
+ * @brief Cấp phát bộ đệm job, chụp snapshot cây, kiểm quyền đọc từng mục, khóa nguồn và đặt chỗ đích.
+ *
+ * Caller gắn sẵn `c->copy_job` trước khi gọi; nếu hàm trả lỗi, caller gọi `copy_cleanup(c)`.
+ *
+ * @param[in,out] c          Kết nối client đang khởi tạo `copy_job`.
+ * @param[in]     source_id  ID file hoặc thư mục nguồn cần sao chép.
+ * @param[in]     name       Tên gốc cần đặt chỗ trong thư mục đích `job->dest_id`.
+ * @return RESULT_OK nếu sẵn sàng chạy; FORBIDDEN, BUSY, CONFLICT, TOO_LARGE, NOT_FOUND hoặc IO_ERROR.
+ */
 static Result prepare_job(Client *c, int64_t source_id, const char *name) {
     struct CopyJob *job = c->copy_job;
     job->tree = calloc(1, sizeof(*job->tree));
@@ -95,7 +105,8 @@ Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
     r = resource_is_descendant(destination_id, source_id, &inside);
     if (r != RESULT_OK) return r;
     if (inside) return BAD_REQUEST;
-    if ((r = acl_can(c->user_id, destination_id, ACTION_CREATE)) != RESULT_OK) return r;
+    r = acl_can(c->user_id, destination_id, ACTION_CREATE);
+    if (r != RESULT_OK) return r;
 
     /* Gắn job vào client ngay: từ đây mọi lỗi chỉ cần gọi copy_cleanup(c). */
     struct CopyJob *job = calloc(1, sizeof(*job));
@@ -109,13 +120,13 @@ Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
 }
 
 /**
- * @brief Mở blob nguồn, tạo tệp tạm mới và khởi tạo ngữ cảnh SHA-256 cho tệp hiện tại trong job.
+ * @brief Mở blob nguồn và tạo tệp tạm mới cho tệp hiện tại trong job COPY.
  *
  * Khi trả lỗi, caller vẫn giữ `job` để gọi `copy_cleanup()` dọn sạch tài nguyên đã mở.
  *
  * @param[in,out] job   Trạng thái `CopyJob` đang chạy.
  * @param[in]     item  Metadata tệp nguồn cần sao chép.
- * @return RESULT_OK nếu mở xong; NOT_FOUND hoặc IO_ERROR nếu lỗi đĩa/OpenSSL.
+ * @return RESULT_OK nếu mở xong; NOT_FOUND hoặc IO_ERROR nếu lỗi đĩa.
  */
 static Result open_file(struct CopyJob *job, const Resource *item) {
     Result r = storage_open_blob(item->storage_key, &job->src_file);
@@ -127,11 +138,13 @@ static Result open_file(struct CopyJob *job, const Resource *item) {
 }
 
 /**
- * @brief Hoàn tất một tệp vừa sao chép: đối chiếu tổng byte + SHA-256 rồi commit temp thành blob riêng.
+ * @brief Hoàn tất một tệp vừa sao chép: đối chiếu tổng số byte rồi commit temp thành blob riêng.
+ *
+ * COPY nội bộ chỉ kiểm tra số byte đã sao chép (SHA-256 giữ từ metadata nguồn).
  *
  * @param[in,out] job   Trạng thái `CopyJob` hiện tại (tăng `job->index` khi xong).
- * @param[in]     item  Metadata tệp nguồn để so sánh kích thước và SHA-256.
- * @return RESULT_OK khi hoàn tất; INTEGRITY_ERROR nếu lệch byte/hash; IO_ERROR nếu lỗi đóng/rename file.
+ * @param[in]     item  Metadata tệp nguồn để đối chiếu kích thước `item->size`.
+ * @return RESULT_OK khi hoàn tất; INTEGRITY_ERROR nếu lỗi đọc hoặc lệch số byte; IO_ERROR nếu lỗi đóng/rename file.
  */
 static Result finish_file(struct CopyJob *job, const Resource *item) {
     if (ferror(job->src_file) || job->copied != item->size) return INTEGRITY_ERROR;

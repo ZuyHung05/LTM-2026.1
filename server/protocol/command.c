@@ -129,10 +129,11 @@ static Result handle_ping(cJSON **data) {
  * Mỗi handler tự kiểm tra đăng nhập để lệnh không tồn tại vẫn trả `BAD_REQUEST`
  * ngay cả khi client chưa đăng nhập.
  *
- * @param[in,out] c     Kết nối client gửi lệnh.
- * @param[in]     cmd   Tên lệnh trích từ JSON request.
- * @param[in]     args  Object JSON tham số lệnh.
- * @param[out]    data  Con trỏ nhận object JSON kết quả (caller sở hữu).
+ * @param[in,out] c       Kết nối client gửi lệnh.
+ * @param[in]     cmd     Tên lệnh trích từ JSON request.
+ * @param[in]     args    Object JSON tham số lệnh.
+ * @param[out]    data    Con trỏ nhận object JSON kết quả (caller sở hữu).
+ * @param[out]    action  Nhận tên hành động chuẩn để ghi audit (`cmd` hoặc `"UNKNOWN_COMMAND"`).
  * @return Mã `Result` của handler tương ứng, hoặc `BAD_REQUEST` nếu lệnh chưa hỗ trợ.
  */
 static Result run_command(Client *c, const char *cmd, const cJSON *args, cJSON **data,
@@ -249,7 +250,14 @@ int command_dispatch(Client *c, const Frame *f) {
     return command_respond(c, r, data);
 }
 
-/** @brief Ghi audit cho thao tác kết thúc sau nhiều lượt select() (COPY, UPLOAD, DOWNLOAD). */
+/**
+ * @brief Ghi nhật ký audit cho thao tác kết thúc sau nhiều lượt `select()` (COPY, UPLOAD, DOWNLOAD).
+ *
+ * @param[in] c            Kết nối client thực hiện thao tác.
+ * @param[in] action       Tên thao tác (`"COPY"`, `"UPLOAD"`, `"DOWNLOAD"`).
+ * @param[in] resource_id  ID tài nguyên liên quan (0 để lưu SQL NULL).
+ * @param[in] result       Mã kết quả cuối cùng của thao tác.
+ */
 void command_audit(Client *c, const char *action, int64_t resource_id, Result result) {
     record_audit(c->user_id, action, resource_id, result, NULL);
 }
@@ -257,8 +265,11 @@ void command_audit(Client *c, const char *action, int64_t resource_id, Result re
 /**
  * @brief Ghi audit và gửi RESPONSE cuối cho COPY, UPLOAD hoặc DOWNLOAD bị lỗi.
  *
- * @param[in] id  ID tài nguyên tạo ra hoặc liên quan; 0 nếu không có.
- * @return 0 nếu xếp RESPONSE thành công; -1 nếu phải đóng kết nối.
+ * @param[in,out] c       Kết nối client nhận RESPONSE cuối.
+ * @param[in]     action  Tên thao tác ghi audit (`"COPY"`, `"UPLOAD"`, `"DOWNLOAD"`).
+ * @param[in]     result  Mã kết quả cuối cùng.
+ * @param[in]     id      ID tài nguyên tạo ra hoặc liên quan; 0 nếu không có.
+ * @return 0 nếu xếp RESPONSE thành công; -1 nếu lỗi bộ nhớ hoặc hàng đợi gửi đầy.
  */
 int command_transfer_finished(Client *c, const char *action, Result result, int64_t id) {
     command_audit(c, action, id, result);
@@ -270,7 +281,14 @@ int command_transfer_finished(Client *c, const char *action, Result result, int6
     return command_respond(c, result, data);
 }
 
-/** @brief Kết thúc COPY: thành công thì ghi ID bản mới, lỗi thì ghi ID nguồn. */
+/**
+ * @brief Kết thúc lệnh COPY: thành công thì ghi audit/trả ID bản mới, lỗi thì ghi audit ID nguồn.
+ *
+ * @param[in,out] c           Kết nối client sở hữu lệnh COPY.
+ * @param[in]     result      Mã kết quả cuối cùng của job COPY.
+ * @param[in]     created_id  ID tài nguyên mới tạo (dùng khi `result == RESULT_OK`).
+ * @return 0 nếu xếp RESPONSE thành công; -1 nếu phải đóng kết nối.
+ */
 int command_copy_finished(Client *c, Result result, int64_t created_id) {
     int64_t id = (result == RESULT_OK) ? created_id : c->copy_source_id;
     c->copy_source_id = 0;

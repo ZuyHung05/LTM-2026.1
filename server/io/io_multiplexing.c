@@ -77,6 +77,12 @@ static int dispatch_buffer(Client *c) {
     return 0;
 }
 
+/**
+ * @brief Chạy thêm một bước của `c->copy_job`; khi xong hoặc lỗi thì dọn job và gửi RESPONSE cuối.
+ *
+ * @param[in,out] c  Kết nối client đang có `c->copy_job != NULL`.
+ * @return 0 nếu tiếp tục hoặc đã xếp RESPONSE thành công; -1 nếu lỗi gửi cần đóng kết nối.
+ */
 static int run_copy(Client *c) {
     int done = 0;
     int64_t created_id = 0;
@@ -86,7 +92,12 @@ static int run_copy(Client *c) {
     return command_copy_finished(c, r, created_id);
 }
 
-/* Còn việc làm được ngay mà không cần chờ socket? */
+/**
+ * @brief Kiểm tra client còn công việc làm được ngay trong RAM mà không cần chờ `select()`.
+ *
+ * @param[in,out] c  Kết nối client cần kiểm tra (`stream_capacity` có thể compact `send_buf`).
+ * @return 1 nếu còn `copy_job` hoặc có sẵn frame hoàn chỉnh đủ chỗ phản hồi; 0 nếu không.
+ */
 static int has_pending_work(Client *c) {
     Frame f;
     size_t n;
@@ -95,6 +106,13 @@ static int has_pending_work(Client *c) {
            frame_peek(c->recv_buf, c->recv_len, &f, &n) == FRAME_READY;
 }
 
+/**
+ * @brief Chấp nhận một kết nối TCP mới, bật `TCP_NODELAY` và `O_NONBLOCK`, rồi thêm vào bảng client.
+ *
+ * Nếu không đặt được non-blocking hoặc bảng `clients` đã đầy thì đóng ngay socket vừa nhận.
+ *
+ * @param[in] listener  Socket lắng nghe TCP non-blocking.
+ */
 static void accept_client(int listener) {
     int fd = accept(listener, NULL, NULL);
     if (fd < 0) return;
@@ -103,6 +121,12 @@ static void accept_client(int listener) {
     if (set_nonblocking(fd) < 0 || client_add(fd) < 0) close(fd);
 }
 
+/**
+ * @brief Đọc thêm dữ liệu non-blocking từ socket vào cuối `c->recv_buf`.
+ *
+ * @param[in,out] c  Kết nối client sẵn sàng đọc (`FD_ISSET` trong `reads`).
+ * @return 0 nếu đọc được dữ liệu hoặc tạm `EINTR`/`EAGAIN`; -1 nếu EOF (`n == 0`) hoặc lỗi socket.
+ */
 static int receive_data(Client *c) {
     ssize_t n = recv(c->fd, c->recv_buf + c->recv_len, BUFFER_CAP - c->recv_len, 0);
     if (n > 0) {
@@ -113,6 +137,12 @@ static int receive_data(Client *c) {
     return -1; /* n == 0: client đóng kết nối; còn lại: lỗi thật. */
 }
 
+/**
+ * @brief Xả dữ liệu đang chờ trong `c->send_buf` và sinh thêm 1 khúc download nếu cần.
+ *
+ * @param[in,out] c  Kết nối client sẵn sàng ghi (`FD_ISSET` trong `writes`).
+ * @return 0 nếu ghi bình thường hoặc chờ lượt writable sau; -1 nếu lỗi socket/transfer cần đóng.
+ */
 static int send_data(Client *c) {
     if (stream_flush(c) < 0) return -1;
     if (transfer_wants_writable(c) && stream_capacity(c) >= HEADER_SIZE + DATA_MAX)
@@ -123,9 +153,9 @@ static int send_data(Client *c) {
 /**
  * @brief Chạy vòng lặp `select()` phục vụ đồng thời tối đa `MAX_CLIENTS` kết nối non-blocking.
  *
- * Mỗi lượt xử lý 1 khúc 64 KiB cho các `copy_job`, dispatch frame có sẵn trong RAM,
- * dựng `readfds`/`writefds` (dùng timeout 0 nếu còn việc nội bộ, ngược lại 200ms để kiểm signal),
- * chấp nhận kết nối mới và thực hiện `stream_flush()`/`recv()`. Thoát ra sẽ đóng sạch toàn bộ client.
+ * Mỗi lượt xử lý 1 bước `copy_job` và dispatch frame sẵn trong RAM, dựng `readfds`/`writefds`
+ * (timeout 0 khi còn việc nội bộ, ngược lại 200ms để kiểm signal), sau `select()` phục vụ
+ * các client đang kết nối trước rồi mới gọi `accept_client()` nhận kết nối mới. Khi dừng sẽ đóng sạch.
  *
  * @param[in] listener  Socket lắng nghe TCP non-blocking đã `bind()` và `listen()`.
  * @return 0 khi dừng gọn bởi SIGINT/SIGTERM; -1 nếu `select()` gặp lỗi khác `EINTR`.

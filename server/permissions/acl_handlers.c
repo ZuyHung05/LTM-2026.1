@@ -19,7 +19,11 @@ typedef struct {
 } AclChange;
 
 /**
- * @brief Đọc `id` trong args và kiểm tra người gọi là chủ của tài nguyên đó.
+ * @brief Đọc `id` trong `args` và xác minh người gọi có quyền chia sẻ (là chủ, không phải root).
+ *
+ * @param[in]  c     Kết nối client đã đăng nhập.
+ * @param[in]  args  JSON chứa trường `id`.
+ * @param[out] out   Struct nhận metadata tài nguyên (thuộc caller).
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN hoặc IO_ERROR.
  */
 static Result read_owned_resource(Client *c, const cJSON *args, Resource *out) {
@@ -33,8 +37,11 @@ static Result read_owned_resource(Client *c, const cJSON *args, Resource *out) {
 }
 
 /**
- * @brief Tìm ID người dùng theo `username` trong args.
- * @return RESULT_OK, BAD_REQUEST nếu thiếu tên, NOT_FOUND nếu không có user, hoặc IO_ERROR.
+ * @brief Tìm ID người dùng theo trường `username` trong `args`.
+ *
+ * @param[in]  args     JSON chứa trường `username`.
+ * @param[out] user_id  Con trỏ nhận ID người dùng tìm được (thuộc caller).
+ * @return RESULT_OK, BAD_REQUEST nếu thiếu/sai kiểu, NOT_FOUND nếu không tồn tại, hoặc IO_ERROR.
  */
 static Result read_target_user(const cJSON *args, int64_t *user_id) {
     const cJSON *name = cJSON_GetObjectItemCaseSensitive(args, "username");
@@ -49,7 +56,13 @@ static Result read_target_user(const cJSON *args, int64_t *user_id) {
     return (step == SQLITE_DONE) ? NOT_FOUND : IO_ERROR;
 }
 
-/** @brief Áp dụng thay đổi cho đúng một tài nguyên. */
+/**
+ * @brief Áp dụng một thay đổi quyền (`CHANGE_VISIBILITY`/`CHANGE_GRANT`/`CHANGE_REVOKE`) cho một mục.
+ *
+ * @param[in] id      ID tài nguyên cần cập nhật.
+ * @param[in] change  Mô tả thay đổi quyền cần áp dụng.
+ * @return RESULT_OK nếu thành công; IO_ERROR nếu SQLite lỗi.
+ */
 static Result change_one(int64_t id, const AclChange *change) {
     switch (change->type) {
     case CHANGE_VISIBILITY: return acl_set_visibility(id, change->visibility);
@@ -59,8 +72,14 @@ static Result change_one(int64_t id, const AclChange *change) {
 }
 
 /**
- * @brief Áp dụng thay đổi cho mọi mục trong cây mà người gọi là chủ (mục của người khác bỏ qua).
- * @return RESULT_OK, TOO_LARGE hoặc IO_ERROR.
+ * @brief Áp dụng thay đổi quyền cho mọi mục do `owner_id` sở hữu bên trong cây `root_id`.
+ *
+ * Các mục của người khác nằm trong cây được bỏ qua an toàn.
+ *
+ * @param[in] owner_id  ID chủ sở hữu thực hiện lệnh.
+ * @param[in] root_id   ID gốc cây cần áp dụng đệ quy.
+ * @param[in] change    Mô tả thay đổi quyền cần áp dụng.
+ * @return RESULT_OK, TOO_LARGE, NOT_FOUND hoặc IO_ERROR.
  */
 static Result change_tree(int64_t owner_id, int64_t root_id, const AclChange *change) {
     TreeSnapshot *tree = malloc(sizeof(*tree));
@@ -75,8 +94,16 @@ static Result change_tree(int64_t owner_id, int64_t root_id, const AclChange *ch
 }
 
 /**
- * @brief Ghi thay đổi quyền trong một transaction; `recursive: true` thì áp dụng cả cây.
- * @return RESULT_OK và `{id}` trong data; nếu lỗi thì không thay đổi gì.
+ * @brief Ghi thay đổi quyền trong một transaction SQLite; hỗ trợ `recursive: true` cho cả cây.
+ *
+ * Nếu bất kỳ bước nào lỗi sẽ `ROLLBACK` toàn bộ transaction.
+ *
+ * @param[in]  c       Kết nối client đã đăng nhập.
+ * @param[in]  args    JSON chứa tùy chọn `recursive?`.
+ * @param[in]  id      ID tài nguyên đích.
+ * @param[in]  change  Mô tả thay đổi quyền cần lưu.
+ * @param[out] data    Nhận `{id}` khi COMMIT thành công (caller giải phóng).
+ * @return RESULT_OK, TOO_LARGE, NOT_FOUND hoặc IO_ERROR.
  */
 static Result save_change(Client *c, const cJSON *args, int64_t id, const AclChange *change,
                           cJSON **data) {
@@ -96,8 +123,12 @@ static Result save_change(Client *c, const cJSON *args, int64_t id, const AclCha
 }
 
 /**
- * @brief Xử lý GET_ACL {id}: trả chế độ chia sẻ và danh sách người được cấp quyền.
- * @return RESULT_OK và `{id, visibility, entries:[{username, permissions}]}` hoặc mã lỗi.
+ * @brief Xử lý `GET_ACL {id}`: trả chế độ hiển thị và danh sách quyền đã cấp cho từng user.
+ *
+ * @param[in]  c     Kết nối client đã đăng nhập (phải là chủ tài nguyên).
+ * @param[in]  args  JSON chứa `id` tài nguyên.
+ * @param[out] data  Nhận `{id, visibility, entries:[{username, permissions}]}` (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN hoặc IO_ERROR.
  */
 Result handle_get_acl(Client *c, const cJSON *args, cJSON **data) {
     Resource item;
@@ -125,7 +156,14 @@ Result handle_get_acl(Client *c, const cJSON *args, cJSON **data) {
     return (step == SQLITE_DONE) ? RESULT_OK : IO_ERROR;
 }
 
-/** @brief Xử lý SET_VISIBILITY {id, visibility, recursive?}. */
+/**
+ * @brief Xử lý `SET_VISIBILITY {id, visibility, recursive?}` đổi chế độ PRIVATE/SHARED/PUBLIC.
+ *
+ * @param[in]  c     Kết nối client đã đăng nhập (phải là chủ tài nguyên).
+ * @param[in]  args  JSON chứa `id`, `visibility` và `recursive?`.
+ * @param[out] data  Nhận `{id}` khi thành công (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
+ */
 Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
     Resource item;
     Result r = read_owned_resource(c, args, &item);
@@ -140,7 +178,14 @@ Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
     return save_change(c, args, item.id, &change, data);
 }
 
-/** @brief Xử lý GRANT {id, username, permissions, recursive?}; tài nguyên chuyển sang SHARED. */
+/**
+ * @brief Xử lý `GRANT {id, username, permissions, recursive?}` cấp/ghi đè quyền và chuyển SHARED.
+ *
+ * @param[in]  c     Kết nối client đã đăng nhập (phải là chủ tài nguyên).
+ * @param[in]  args  JSON chứa `id`, `username`, `permissions` (1..7) và `recursive?`.
+ * @param[out] data  Nhận `{id}` khi thành công (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
+ */
 Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
     Resource item;
     Result r = read_owned_resource(c, args, &item);
@@ -157,7 +202,14 @@ Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
     return save_change(c, args, item.id, &change, data);
 }
 
-/** @brief Xử lý REVOKE {id, username, recursive?}. */
+/**
+ * @brief Xử lý `REVOKE {id, username, recursive?}` thu hồi quyền của một user trên tài nguyên.
+ *
+ * @param[in]  c     Kết nối client đã đăng nhập (phải là chủ tài nguyên).
+ * @param[in]  args  JSON chứa `id`, `username` và `recursive?`.
+ * @param[out] data  Nhận `{id}` khi thành công (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
+ */
 Result handle_revoke(Client *c, const cJSON *args, cJSON **data) {
     Resource item;
     Result r = read_owned_resource(c, args, &item);

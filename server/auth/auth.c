@@ -107,6 +107,16 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     return RESULT_OK;
 }
 
+/**
+ * @brief Đối chiếu mật khẩu đầu vào với salt/hash/iterations lưu trong SQLite của `user_id`.
+ *
+ * Kiểm tra độ dài BLOB của salt và hash trước khi gọi `password_verify()`.
+ *
+ * @param[in] user_id   ID người dùng cần xác minh mật khẩu.
+ * @param[in] password  Chuỗi mật khẩu thuần cần kiểm tra.
+ * @return RESULT_OK nếu mật khẩu khớp; UNAUTHENTICATED nếu sai;
+ *         NOT_FOUND nếu user không tồn tại; IO_ERROR nếu DB lỗi hoặc BLOB hỏng.
+ */
 static Result check_password(int64_t user_id, const char *password) {
     sqlite3_stmt *stmt =
         db_prepare("SELECT salt, password_hash, iterations FROM users WHERE id = ?");

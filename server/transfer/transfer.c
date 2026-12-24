@@ -30,7 +30,13 @@ struct Transfer {
     char sha256[65];
 };
 
-/** @brief Dọn mọi thứ lần truyền đang giữ; không làm gì nếu client không truyền file. */
+/**
+ * @brief Dọn sạch toàn bộ tài nguyên lần truyền đang giữ (FILE, SHA, temp, đặt chỗ hoặc khóa đọc).
+ *
+ * An toàn khi gọi nếu `c->transfer == NULL`; giải phóng bộ nhớ và đặt `c->transfer = NULL`.
+ *
+ * @param[in,out] c  Kết nối client cần dọn trạng thái truyền file.
+ */
 void transfer_cleanup(Client *c) {
     struct Transfer *t = c->transfer;
     if (t == NULL) return;
@@ -47,7 +53,11 @@ void transfer_cleanup(Client *c) {
     c->transfer = NULL;
 }
 
-/** @brief Bỏ dở lần truyền (mất kết nối, LOGOUT, CANCEL): ghi audit đúng tên thao tác rồi dọn. */
+/**
+ * @brief Bỏ dở lần truyền (mất kết nối, LOGOUT, CANCEL): ghi audit đúng tên thao tác rồi dọn.
+ *
+ * @param[in,out] c  Kết nối client có lượt truyền đang bị hủy giữa chừng.
+ */
 void transfer_abort(Client *c) {
     struct Transfer *t = c->transfer;
     if (t == NULL) return;
@@ -56,7 +66,13 @@ void transfer_abort(Client *c) {
     transfer_cleanup(c);
 }
 
-/** @brief Đọc kích thước file (số nguyên >= 0) từ JSON; trả 1 nếu hợp lệ. */
+/**
+ * @brief Đọc kích thước file (số nguyên trong khoảng `0..2^53 - 1`) từ phần tử JSON.
+ *
+ * @param[in]  item  Phần tử cJSON chứa kích thước file.
+ * @param[out] size  Nhận giá trị kích thước `uint64_t` khi hợp lệ (thuộc caller).
+ * @return 1 nếu hợp lệ và đã ghi `*size`; 0 nếu thiếu, sai kiểu, âm hoặc có phần thập phân.
+ */
 static int read_size(const cJSON *item, uint64_t *size) {
     if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > 9007199254740991.0)
         return 0;
@@ -65,9 +81,14 @@ static int read_size(const cJSON *item, uint64_t *size) {
 }
 
 /**
- * @brief Xử lý UPLOAD_BEGIN {parent_id?, name, size}: kiểm quyền, giữ tên, mở file tạm.
+ * @brief Xử lý UPLOAD_BEGIN `{parent_id?, name, size}`: kiểm quyền, giữ tên, mở file tạm.
  *
- * File chưa xuất hiện trong LIST cho tới khi FILE_END được kiểm tra xong.
+ * File chưa xuất hiện trong LIST cho tới khi `FILE_END` được kiểm tra và commit thành công.
+ *
+ * @param[in,out] c     Kết nối client đã đăng nhập (gán `c->transfer` khi thành công).
+ * @param[in]     args  JSON chứa `parent_id?`, `name`, `size`.
+ * @param[out]    data  Nhận `{state:"READY"}` (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, FORBIDDEN, NOT_FOUND, CONFLICT, BUSY hoặc IO_ERROR.
  */
 Result handle_upload_begin(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
@@ -109,7 +130,13 @@ Result handle_upload_begin(Client *c, const cJSON *args, cJSON **data) {
     return RESULT_OK;
 }
 
-/** @brief Ghi một khúc FILE_DATA vào file tạm và cộng vào hash. */
+/**
+ * @brief Ghi một khúc `FILE_DATA` vào tệp tạm và cập nhật ngữ cảnh băm SHA-256.
+ *
+ * @param[in,out] t  Trạng thái upload đang hoạt động (tăng `t->done`).
+ * @param[in]     f  Frame `FILE_DATA` mượn payload từ `recv_buf`.
+ * @return RESULT_OK nếu ghi xong; INTEGRITY_ERROR nếu vượt `t->size`; IO_ERROR nếu ghi/băm lỗi.
+ */
 static Result save_chunk(struct Transfer *t, const Frame *f) {
     if (t->done + f->len > t->size) return INTEGRITY_ERROR;
     if (fwrite(f->payload, 1, f->len, t->file) != f->len) return IO_ERROR;
@@ -118,7 +145,13 @@ static Result save_chunk(struct Transfer *t, const Frame *f) {
     return RESULT_OK;
 }
 
-/** @brief Tính SHA-256 của dữ liệu đã nhận thành chuỗi hex 64 ký tự. */
+/**
+ * @brief Kết thúc phép băm SHA-256 của dữ liệu đã nhận và định dạng chuỗi 64 ký tự hex thường.
+ *
+ * @param[in,out] t    Trạng thái upload chứa ngữ cảnh `EVP_MD_CTX`.
+ * @param[out]    hex  Mảng 65 byte nhận chuỗi SHA-256 hex kết thúc `'\0'` (thuộc caller).
+ * @return RESULT_OK nếu băm xong; IO_ERROR nếu OpenSSL báo lỗi.
+ */
 static Result finish_hash(struct Transfer *t, char hex[65]) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
@@ -128,8 +161,12 @@ static Result finish_hash(struct Transfer *t, char hex[65]) {
 }
 
 /**
- * @brief Xử lý FILE_END {size, sha256}: kiểm tra đủ byte, đúng hash rồi mới lưu chính thức.
- * @return RESULT_OK và ID file mới, hoặc BAD_REQUEST, INTEGRITY_ERROR, IO_ERROR.
+ * @brief Xử lý `FILE_END {size, sha256}`: kiểm tra đủ byte, đúng hash rồi commit blob và metadata.
+ *
+ * @param[in,out] c   Kết nối client đang upload.
+ * @param[in]     f   Frame `FILE_END` chứa JSON `{size, sha256}`.
+ * @param[out]    id  Nhận ID tài nguyên mới tạo khi thành công (thuộc caller).
+ * @return RESULT_OK nếu hoàn tất; BAD_REQUEST, INTEGRITY_ERROR, CONFLICT hoặc IO_ERROR.
  */
 static Result finish_upload(Client *c, const Frame *f, int64_t *id) {
     struct Transfer *t = c->transfer;
@@ -168,10 +205,14 @@ static Result finish_upload(Client *c, const Frame *f, int64_t *id) {
 }
 
 /**
- * @brief Nhận FILE_DATA hoặc FILE_END của upload.
+ * @brief Nhận frame `FILE_DATA` hoặc `FILE_END` của phiên upload hiện tại.
  *
- * Client gửi liên tục, không chờ trả lời từng khúc. Nếu lỗi giữa chừng, server bỏ qua các khúc
- * còn lại và chỉ trả một RESPONSE khi gặp FILE_END, nên hai bên không bị lệch thứ tự.
+ * Client gửi liên tục không chờ ACK từng khúc. Nếu lỗi giữa chừng, server nhớ lỗi,
+ * bỏ qua các khúc còn lại và chỉ trả một RESPONSE ở `FILE_END` để hai bên không lệch thứ tự.
+ *
+ * @param[in,out] c  Kết nối client gửi frame.
+ * @param[in]     f  Frame `FILE_DATA` hoặc `FILE_END` mượn từ `recv_buf`.
+ * @return 0 nếu xử lý xong và giữ kết nối; -1 nếu xếp RESPONSE thất bại cần đóng socket.
  */
 int transfer_on_frame(Client *c, const Frame *f) {
     struct Transfer *t = c->transfer;
@@ -187,7 +228,14 @@ int transfer_on_frame(Client *c, const Frame *f) {
     return command_transfer_finished(c, "UPLOAD", r, id);
 }
 
-/** @brief Xử lý DOWNLOAD_BEGIN {id}: kiểm quyền, giữ khóa đọc, mở blob. */
+/**
+ * @brief Xử lý `DOWNLOAD_BEGIN {id}`: kiểm quyền đọc, giữ khóa `LOCK_READ` và mở blob.
+ *
+ * @param[in,out] c     Kết nối client đã đăng nhập (gán `c->transfer` khi thành công).
+ * @param[in]     args  JSON chứa `id` của tệp nguồn.
+ * @param[out]    data  Nhận `{state:"READY", name, size, sha256}` (caller giải phóng).
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY hoặc IO_ERROR.
+ */
 Result handle_download_begin(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
     int64_t id = 0;
@@ -225,11 +273,22 @@ Result handle_download_begin(Client *c, const cJSON *args, cJSON **data) {
     return RESULT_OK;
 }
 
+/**
+ * @brief Kiểm tra kết nối có đang download cần theo dõi sự kiện writable trong `select()` không.
+ *
+ * @param[in] c  Kết nối client cần kiểm tra.
+ * @return 1 nếu đang download; 0 nếu không có transfer hoặc đang upload.
+ */
 int transfer_wants_writable(const Client *c) {
     return c->transfer != NULL && !c->transfer->is_upload;
 }
 
-/** @brief Gửi FILE_END {size, sha256} rồi nhả khóa đọc. */
+/**
+ * @brief Xếp frame `FILE_END {size, sha256}`, dọn trạng thái download, nhả khóa đọc và ghi audit OK.
+ *
+ * @param[in,out] c  Kết nối client đã gửi hết các khúc dữ liệu download.
+ * @return 0 nếu xếp `FILE_END` thành công; -1 nếu hàng đợi gửi thiếu chỗ.
+ */
 static int finish_download(Client *c) {
     struct Transfer *t = c->transfer;
     char json[160];
@@ -243,7 +302,10 @@ static int finish_download(Client *c) {
 }
 
 /**
- * @brief Mỗi lượt select() chỉ đọc và gửi một khúc, nên client khác vẫn được phục vụ.
+ * @brief Đọc và xếp tối đa một khúc `DATA_MAX` byte (hoặc `FILE_END` khi xong) mỗi lượt `select()`.
+ *
+ * @param[in,out] c  Kết nối client đang download và `send_buf` đủ chỗ cho một frame dữ liệu.
+ * @return 0 nếu xếp frame thành công; -1 nếu xếp frame/RESPONSE thất bại cần đóng socket.
  */
 int transfer_on_writable(Client *c) {
     struct Transfer *t = c->transfer;
@@ -261,7 +323,14 @@ int transfer_on_writable(Client *c) {
     return frame_enqueue(c, FILE_DATA, chunk, (uint32_t)want);
 }
 
-/** @brief Xử lý CANCEL {}: bỏ lần truyền đang chạy, kết nối vẫn dùng tiếp được. */
+/**
+ * @brief Xử lý `CANCEL {}`: hủy lượt truyền đang chạy, ghi audit lỗi và giữ kết nối mở.
+ *
+ * @param[in,out] c     Kết nối client đang có `c->transfer != NULL`.
+ * @param[in]     args  Object JSON tham số (không dùng).
+ * @param[out]    data  Không sử dụng.
+ * @return RESULT_OK khi hủy xong; UNAUTHENTICATED nếu chưa đăng nhập; INVALID_STATE nếu không có transfer.
+ */
 Result handle_cancel(Client *c, const cJSON *args, cJSON **data) {
     (void)args;
     (void)data;
