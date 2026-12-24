@@ -47,6 +47,40 @@ Result resource_permissions(int64_t user_id, const Resource *item, int *permissi
 }
 
 /**
+ * @brief Đổi enum `Visibility` sang chuỗi tên chuẩn ("PRIVATE", "SHARED", "PUBLIC").
+ *
+ * @param[in] v  Giá trị chế độ hiển thị của tài nguyên.
+ * @return Chuỗi hằng tĩnh tương ứng (không cần giải phóng).
+ */
+const char *visibility_name(Visibility v) {
+    if (v == PUBLIC) return "PUBLIC";
+    if (v == SHARED) return "SHARED";
+    return "PRIVATE";
+}
+
+/**
+ * @brief Chuyển metadata `Resource` cùng quyền hiệu lực sang object JSON chuẩn cho LIST/SEARCH.
+ *
+ * @param[in] item         Metadata tài nguyên cần xuất JSON.
+ * @param[in] permissions  Bitmask quyền hiệu lực (0..7) của người dùng hiện tại.
+ * @return Con trỏ `cJSON*` mới cấp phát (caller chịu trách nhiệm gắn vào cha hoặc `cJSON_Delete`),
+ *         hoặc NULL nếu thiếu bộ nhớ.
+ */
+cJSON *resource_json(const Resource *item, int permissions) {
+    cJSON *obj = cJSON_CreateObject();
+    if (obj == NULL) return NULL;
+    cJSON_AddNumberToObject(obj, "id", (double)item->id);
+    cJSON_AddNumberToObject(obj, "parent_id", (double)item->parent_id);
+    cJSON_AddNumberToObject(obj, "owner_id", (double)item->owner_id);
+    cJSON_AddStringToObject(obj, "name", item->name);
+    cJSON_AddStringToObject(obj, "kind", (item->kind == RESOURCE_DIR) ? "DIR" : "FILE");
+    cJSON_AddStringToObject(obj, "visibility", visibility_name(item->visibility));
+    cJSON_AddNumberToObject(obj, "size", (double)item->size);
+    cJSON_AddNumberToObject(obj, "permissions", permissions);
+    return obj;
+}
+
+/**
  * @brief Callback của `resource_list()`: lọc quyền ACL và thêm từng mục vào mảng JSON.
  *
  * Mục không được quyền xem (`FORBIDDEN`) bị bỏ qua an toàn; lỗi hệ thống dừng duyệt.
@@ -71,54 +105,10 @@ static int list_visit(const Resource *r, void *opaque) {
         return -1;
     }
 
-    cJSON *item = cJSON_CreateObject();
-    if (item == NULL) {
-        return -1;
-    }
-
-    const char *vis = "PRIVATE";
-    if (r->visibility == PUBLIC) {
-        vis = "PUBLIC";
-    } else if (r->visibility == SHARED) {
-        vis = "SHARED";
-    }
-
-    cJSON_AddNumberToObject(item, "id", (double)r->id);
-    cJSON_AddNumberToObject(item, "parent_id", (double)r->parent_id);
-    cJSON_AddNumberToObject(item, "owner_id", (double)r->owner_id);
-    cJSON_AddStringToObject(item, "name", r->name);
-    cJSON_AddStringToObject(item, "kind", (r->kind == RESOURCE_DIR) ? "DIR" : "FILE");
-    cJSON_AddStringToObject(item, "visibility", vis);
-    cJSON_AddNumberToObject(item, "size", (double)r->size);
-    cJSON_AddNumberToObject(item, "permissions", permissions);
+    cJSON *item = resource_json(r, permissions);
+    if (item == NULL) return -1;
     cJSON_AddItemToArray(ctx->items, item);
     return 0;
-}
-
-/**
- * @brief Kiểm tra quyền sửa (MOVE + CREATE ở cha) trên toàn bộ cây con trước khi sửa thư mục.
- *
- * Cấp phát `TreeSnapshot` trên heap và tự giải phóng trước khi trả về.
- *
- * @param[in] user_id  ID người thực hiện thao tác.
- * @param[in] root_id  ID thư mục gốc của cây con cần kiểm tra.
- * @return RESULT_OK nếu mọi node trong cây đều được phép; FORBIDDEN, TOO_LARGE hoặc IO_ERROR nếu lỗi.
- */
-static Result editable_tree(int64_t user_id, int64_t root_id) {
-    TreeSnapshot *tree = malloc(sizeof(*tree));
-    if (tree == NULL) {
-        return IO_ERROR;
-    }
-    Result r = tree_snapshot(root_id, tree);
-    for (int i = 0; r == RESULT_OK && i < tree->count; ++i) {
-        Resource *node = &tree->entries[i].resource;
-        r = acl_can(user_id, node->id, ACTION_MOVE);
-        if (r == RESULT_OK) {
-            r = acl_can(user_id, node->parent_id, ACTION_CREATE);
-        }
-    }
-    free(tree);
-    return r;
 }
 
 /**
@@ -129,18 +119,41 @@ static Result editable_tree(int64_t user_id, int64_t root_id) {
  */
 static Result check_tree_free(int64_t id) {
     int busy = 0;
-    Result r = lock_busy_tree_checked(id, &busy);
+    Result r = lock_busy_tree(id, &busy);
     if (r != RESULT_OK) {
         return r;
     }
     if (busy) {
         return BUSY;
     }
-    r = reservation_busy_tree_checked(id, &busy);
+    r = reservation_busy_tree(id, &busy);
     if (r != RESULT_OK) {
         return r;
     }
     return busy ? BUSY : RESULT_OK;
+}
+
+/**
+ * @brief Kiểm tra các điều kiện chung trước khi sửa/xóa/di chuyển một tài nguyên.
+ *
+ * Gồm: tồn tại trong DB, không phải thư mục root, có quyền `action` trên đích, có `ACTION_CREATE`
+ * (`w+x`) trên thư mục cha, và cây không đang bị giữ khóa/đặt chỗ.
+ *
+ * @param[in]  c       Kết nối client đã đăng nhập.
+ * @param[in]  id      ID tài nguyên cần thao tác.
+ * @param[in]  action  Hành động kiểm tra (`ACTION_RENAME`, `ACTION_DELETE`, `ACTION_MOVE`).
+ * @param[out] out     Struct nhận metadata tài nguyên đã đọc (thuộc caller).
+ * @return RESULT_OK nếu đủ điều kiện; NOT_FOUND, FORBIDDEN, BUSY hoặc IO_ERROR.
+ */
+static Result check_can_modify(Client *c, int64_t id, Action action, Resource *out) {
+    Result r = resource_get(id, out);
+    if (r != RESULT_OK) return r;
+    if (out->parent_id == 0) return FORBIDDEN; /* Không ai được sửa thư mục root. */
+    r = acl_can(c->user_id, id, action);
+    if (r != RESULT_OK) return r;
+    r = acl_can(c->user_id, out->parent_id, ACTION_CREATE);
+    if (r != RESULT_OK) return r;
+    return check_tree_free(id);
 }
 
 /**
@@ -206,7 +219,7 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
  * @brief Xử lý lệnh LIST liệt kê các mục con của `parent_id` (mặc định `c->cwd_id`).
  *
  * @param[in]  c     Kết nối client đã đăng nhập.
- * @param[in]  args  JSON chứa `parent_id?`, `limit?` (1..50), `after_id?` (>= 0).
+ * @param[in]  args  JSON chứa `parent_id?`, `limit?` (mặc định và tối đa 20), `after_id?` (>= 0).
  * @param[out] data  Nhận `{items, next_after_id}` (caller giải phóng).
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN hoặc IO_ERROR.
  */
@@ -221,23 +234,9 @@ Result handle_list(Client *c, const cJSON *args, cJSON **data) {
         return BAD_REQUEST;
     }
 
-    int64_t after = 0;
-    const cJSON *cur = cJSON_GetObjectItemCaseSensitive(args, "after_id");
-    if (cur != NULL) {
-        if (!cJSON_IsNumber(cur) || cur->valuedouble < 0) {
-            return BAD_REQUEST;
-        }
-        after = (int64_t)cur->valuedouble;
-    }
-
-    int limit = 50;
-    const cJSON *lim = cJSON_GetObjectItemCaseSensitive(args, "limit");
-    if (lim != NULL) {
-        if (!cJSON_IsNumber(lim) || lim->valueint < 1 || lim->valueint > 50) {
-            return BAD_REQUEST;
-        }
-        limit = lim->valueint;
-    }
+    int limit;
+    int64_t after;
+    if (!page_args(args, 20, 20, &limit, &after)) return BAD_REQUEST;
 
     /* 2. Kiểm tra thư mục cha tồn tại và user có quyền liệt kê (r+x). */
     Resource parent;
@@ -263,11 +262,7 @@ Result handle_list(Client *c, const cJSON *args, cJSON **data) {
         return r;
     }
 
-    if (next > 0) {
-        cJSON_AddNumberToObject(*data, "next_after_id", (double)next);
-    } else {
-        cJSON_AddNullToObject(*data, "next_after_id");
-    }
+    add_next_cursor(*data, next);
     return RESULT_OK;
 }
 
@@ -322,12 +317,13 @@ Result handle_mkdir(Client *c, const cJSON *args, cJSON **data) {
 /**
  * @brief Xử lý lệnh RENAME đổi tên file hoặc thư mục trong SQLite.
  *
- * Cấm đổi tên root, chặn khi đang bị khóa/đặt chỗ và kiểm quyền toàn cây với thư mục.
+ * Cấm đổi tên root, yêu cầu quyền sở hữu + `w+x` ở cha và chặn khi cây đang bị khóa/đặt chỗ
+ * (không chụp hay kiểm quyền toàn cây con).
  *
  * @param[in]  c     Kết nối client đã đăng nhập.
  * @param[in]  args  JSON chứa `id` và `name` mới.
  * @param[out] data  Nhận `{id, name}` (caller giải phóng).
- * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY, CONFLICT, TOO_LARGE hoặc IO_ERROR.
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY, CONFLICT hoặc IO_ERROR.
  */
 Result handle_rename(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) {
@@ -346,23 +342,8 @@ Result handle_rename(Client *c, const cJSON *args, cJSON **data) {
 
     /* 2. Kiểm tra tồn tại, cấm root, quyền sở hữu + quyền cha và trạng thái khóa. */
     Resource target;
-    Result r = resource_get(id, &target);
-    if (r != RESULT_OK) {
-        return r;
-    }
-    if (target.parent_id == 0) {
-        return FORBIDDEN;
-    }
-    if ((r = acl_can(c->user_id, id, ACTION_RENAME)) != RESULT_OK ||
-        (r = acl_can(c->user_id, target.parent_id, ACTION_CREATE)) != RESULT_OK) {
-        return r;
-    }
-    if (target.kind == RESOURCE_DIR && (r = editable_tree(c->user_id, id)) != RESULT_OK) {
-        return r;
-    }
-    if ((r = check_tree_free(id)) != RESULT_OK) {
-        return r;
-    }
+    Result r = check_can_modify(c, id, ACTION_RENAME, &target);
+    if (r != RESULT_OK) return r;
 
     /* 3. Đặt chỗ tên mới (nếu khác tên cũ) rồi cập nhật SQLite. */
     if (strcmp(target.name, name->valuestring) != 0) {
@@ -389,7 +370,8 @@ Result handle_rename(Client *c, const cJSON *args, cJSON **data) {
  * @brief Xử lý lệnh DELETE xóa file hoặc xóa đệ quy cả cây thư mục.
  *
  * Kiểm quyền và trạng thái bận trên toàn bộ cây trước khi xóa metadata trong 1 transaction,
- * sau đó xóa blob vật lý và đưa `cwd_id` của các kết nối đang ở trong cây về `root_id`.
+ * sau đó xóa blob vật lý (lỗi `unlink` sau COMMIT chỉ ghi cảnh báo stderr, vẫn trả `RESULT_OK`)
+ * và đưa `cwd_id` của các kết nối đang ở trong cây về `root_id`.
  *
  * @param[in]  c     Kết nối client đã đăng nhập.
  * @param[in]  args  JSON chứa `id` tài nguyên cần xóa.
@@ -407,18 +389,8 @@ Result handle_delete(Client *c, const cJSON *args, cJSON **data) {
         return BAD_REQUEST;
     }
     Resource src;
-    Result r = resource_get(id, &src);
-    if (r != RESULT_OK) {
-        return r;
-    }
-    if (src.parent_id == 0) {
-        return FORBIDDEN;
-    }
-    if ((r = acl_can(c->user_id, id, ACTION_DELETE)) != RESULT_OK ||
-        (r = acl_can(c->user_id, src.parent_id, ACTION_CREATE)) != RESULT_OK ||
-        (r = check_tree_free(id)) != RESULT_OK) {
-        return r;
-    }
+    Result r = check_can_modify(c, id, ACTION_DELETE, &src);
+    if (r != RESULT_OK) return r;
 
     /* 2. Chụp snapshot cây và kiểm tra quyền DELETE trên từng mục con. */
     TreeSnapshot *tree = malloc(sizeof(*tree));
@@ -440,7 +412,7 @@ Result handle_delete(Client *c, const cJSON *args, cJSON **data) {
 
     /* 3. Xóa metadata trong transaction, xóa blob và cập nhật cwd của các phiên khác. */
     r = resource_delete_tree(tree);
-    if (r == RESULT_OK || (r == IO_ERROR && resource_get(id, &src) == NOT_FOUND)) {
+    if (r == RESULT_OK) {
         reset_clients_cwd(tree);
     }
     free(tree);
@@ -477,42 +449,10 @@ Result handle_move(Client *c, const cJSON *args, cJSON **data) {
     }
 
     Resource src;
-    Resource dst;
-    Result r = resource_get(id, &src);
-    if (r != RESULT_OK) {
-        return r;
-    }
-    if (src.parent_id == 0) {
-        return FORBIDDEN;
-    }
-    r = resource_get(dest_id, &dst);
-    if (r != RESULT_OK) {
-        return r;
-    }
-    if (dst.kind != RESOURCE_DIR) {
-        return BAD_REQUEST;
-    }
-
-    /* 2. Kiểm tra quyền nguồn/đích, quyền toàn cây, khóa bận và chống chu trình. */
-    if ((r = acl_can(c->user_id, id, ACTION_MOVE)) != RESULT_OK ||
-        (r = acl_can(c->user_id, src.parent_id, ACTION_CREATE)) != RESULT_OK ||
-        (r = acl_can(c->user_id, dest_id, ACTION_CREATE)) != RESULT_OK) {
-        return r;
-    }
-    if (src.kind == RESOURCE_DIR && (r = editable_tree(c->user_id, id)) != RESULT_OK) {
-        return r;
-    }
-    if ((r = check_tree_free(id)) != RESULT_OK) {
-        return r;
-    }
-
-    int cycle = 0;
-    if ((r = resource_is_descendant(dest_id, id, &cycle)) != RESULT_OK) {
-        return r;
-    }
-    if (cycle) {
-        return BAD_REQUEST;
-    }
+    Result r = check_can_modify(c, id, ACTION_MOVE, &src);
+    if (r != RESULT_OK) return r;
+    r = acl_can(c->user_id, dest_id, ACTION_CREATE);
+    if (r != RESULT_OK) return r;
 
     /* 3. Đặt chỗ tên tại đích (nếu đổi cha) và cập nhật `parent_id` trong SQLite. */
     if (dest_id != src.parent_id) {

@@ -24,7 +24,7 @@ Tốc độ, tính tổng quát và khả năng mở rộng chỉ xét khi requi
 - [ ] Không sửa file ngoài phạm vi task.
 - [ ] Giải thích được mỗi nhánh `if` bằng một câu, gắn với requirement hoặc một lỗi có thể xảy ra thật.
 
-Việc còn lại và thứ tự thực hiện nằm ở `docs/PLAN_CON_LAI.md` (file chỉ có trên máy, không được Git theo dõi).
+Việc còn lại và thứ tự thực hiện nằm ở `docs/PLAN_FINAL.md` (file chỉ có trên máy, không được Git theo dõi).
 
 ## 1. Nguyên tắc cốt lõi: Bám sát Req — Code C mạch lạc, tách lớp rõ ràng
 - Trước khi làm bất kỳ task nào, đọc kỹ đúng yêu cầu của ngày đó trong `IT4062_Nhom6_File_Server_Plan_10_ngay.md` (và `docs/requirement.txt`) và **chỉ triển khai đúng những gì yêu cầu**.
@@ -112,7 +112,7 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
   - Kiểm tra quyền qua `acl_can()` (owner / `PRIVATE` / `SHARED` / `PUBLIC` + quyền duyệt `x` trên các cha).
   - Cấm đổi tên / xóa / di chuyển thư mục gốc `root` (`parent_id == 0`).
   - Chặn `MOVE` tạo chu trình (`resource_is_descendant`), chặn sửa/xóa khi đang bị khóa (`BUSY`), chặn trùng tên (`CONFLICT`).
-  - `COPY` tạo blob độc lập (`storage_key` mới), chia khúc 64 KiB theo vòng `select()` để không làm treo client khác, kiểm tra kích thước + SHA-256.
+  - `COPY` tạo blob độc lập (`storage_key` mới), chia khúc 64 KiB theo vòng `select()` để không làm treo client khác và kiểm tra số byte (upload và download kiểm tra cả kích thước lẫn SHA-256).
   - Ghi `audit_log()` vào bảng `audit_logs` (không ghi mật khẩu).
 
 ### Tạm thời CHƯA xử lý (tránh làm code phức tạp, khó hiểu)
@@ -125,7 +125,7 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
   - Tạo file tạm bằng `mkstemp()`, hoàn tất bằng `rename(tmp, dest)` (không dùng `link()` + `unlink()` rollback).
   - Khi `DELETE` file: xóa dòng trong SQLite rồi gọi thẳng `storage_remove_blob()` (`unlink()`). **Không** tạo `storage/trash/`, không làm `fatal_storage_error`, không `cleanup_pending`, không crash-recovery khi mất điện giữa chừng.
 - **JSON & Phân trang làm đơn giản**:
-  - Không serialize nháp từng phần tử để đo dung lượng 16 KiB trong `LIST`/`SEARCH` (giới hạn `limit` hợp lý tối đa 50 mục/trang và kiểm tổng chuỗi JSON sau khi build không vượt `CONTROL_MAX`).
+  - Không serialize nháp từng phần tử để đo dung lượng 16 KiB trong `LIST`/`SEARCH` (`LIST` mặc định/tối đa 20 mục/trang, `SEARCH` tối đa 50 mục/trang và kiểm tổng chuỗi JSON sau khi build không vượt `CONTROL_MAX`).
   - Ghi `audit_log()` chỉ cần bỏ qua `PING`, không cần cơ chế whitelist chuỗi `|CMD|`.
 
 ## 4. Quy chuẩn comment Doxygen tiếng Việt (BẮT BUỘC)
@@ -154,7 +154,7 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
   - Không comment máy móc những câu lệnh hiển nhiên; không ghi chú tính năng chưa implement như thể đã chạy.
 
 ## 5. Quy trình thực hiện và kiểm thử
-1. **Đọc đúng yêu cầu** trong `docs/requirement.txt` và `IT4062_Nhom6_File_Server_Plan_10_ngay.md`, bám đúng phần việc của Hưng (tránh làm chồng sang phần của Hoàng).
+1. **Đọc đúng yêu cầu** trong `docs/requirement.txt` và `docs/PLAN_FINAL.md`, bám sát danh sách tính năng đã đăng ký.
 2. **Thiết kế bản đơn giản nhất đạt yêu cầu trước**: ưu tiên luồng chính chạy đúng + các trường hợp biên bắt buộc ở mục 3; không tự thêm lớp abstraction hay cơ chế phòng thủ chưa yêu cầu.
-3. **Giữ contract giữa Hưng và Hoàng**: giữ ổn định các header giao tiếp (`frame.h`, `stream.h`, `resource.h`, `storage.h`, `locks.h`, `acl.h`, `transfer.h`). Nếu cần thay đổi chữ ký hàm, protocol hoặc schema, cập nhật đồng bộ test và ghi rõ ảnh hưởng trong `docs/protocol.md`.
+3. **Giữ ổn định các header giao tiếp** (`frame.h`, `stream.h`, `resource.h`, `storage.h`, `locks.h`, `acl.h`, `transfer.h`; lưu ý `transfer.h` và `locks.h` đã đổi chữ ký: `transfer_on_frame`/`transfer_on_writable` trả `int`, bổ sung `transfer_abort`, còn `lock_busy_tree`/`reservation_busy_tree` nhận `int *busy` và trả `Result`). Nếu cần thay đổi chữ ký hàm, protocol hoặc schema, cập nhật đồng bộ test và ghi rõ ảnh hưởng trong `docs/protocol.md`.
 4. **Kiểm tra sau khi sửa**: biên dịch sạch với `-std=c11 -Wall -Wextra` (không warning) và chạy đầy đủ test (`make -C server test`), không xóa hay làm yếu test để pass. Mục tiêu nghiệm thu chính thức là **Linux/WSL** (kết quả trên macOS không thay thế nghiệm thu Linux).

@@ -160,7 +160,7 @@ Result handle_logout(Client *c, const cJSON *args, cJSON **data) {
     }
 
     /* Dọn mọi transfer và khóa/đặt chỗ gắn với slot này trước khi xóa phiên. */
-    transfer_cleanup(c);
+    transfer_abort(c);
     lock_release_client((int)(c - clients));
     c->authenticated = 0;
     c->user_id = 0;

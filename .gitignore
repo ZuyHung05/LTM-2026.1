@@ -1,5 +1,6 @@
 *.o
 server/file_server
+server/client
 server/test_frame
 server/test_stream
 server/test_day3

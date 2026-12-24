@@ -4,6 +4,7 @@
 #include "search.h"
 #include "../database/db.h"
 #include "../permissions/acl.h"
+#include "../protocol/json_args.h"
 #include <sqlite3.h>
 #include <string.h>
 
@@ -76,9 +77,8 @@ static Result search_visit(const Resource *item, void *opaque) {
     }
 
     /* Tra cứu username của chủ sở hữu để trả kèm kết quả tìm kiếm. */
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "SELECT username FROM users WHERE id=?", -1,
-                           &stmt, NULL) != SQLITE_OK) {
+    sqlite3_stmt *stmt = db_prepare("SELECT username FROM users WHERE id=?");
+    if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, item->owner_id);
@@ -95,33 +95,17 @@ static Result search_visit(const Resource *item, void *opaque) {
         return r;
     }
 
-    cJSON *obj = cJSON_CreateObject();
+    Resource shown = *item;
+    if (item->owner_id != ctx->user_id && item->visibility != PRIVATE) {
+        shown.parent_id = 0; /* Không lộ thư mục cha PRIVATE của người khác. */
+    }
+    cJSON *obj = resource_json(&shown, permissions);
     if (obj == NULL) {
         sqlite3_finalize(stmt);
         return IO_ERROR;
     }
-
-    int64_t visible_parent = item->parent_id;
-    if (item->owner_id != ctx->user_id && item->visibility != PRIVATE) {
-        visible_parent = 0;
-    }
-    const char *vis = "PRIVATE";
-    if (item->visibility == PUBLIC) {
-        vis = "PUBLIC";
-    } else if (item->visibility == SHARED) {
-        vis = "SHARED";
-    }
-
-    cJSON_AddNumberToObject(obj, "id", (double)item->id);
-    cJSON_AddNumberToObject(obj, "parent_id", (double)visible_parent);
-    cJSON_AddNumberToObject(obj, "owner_id", (double)item->owner_id);
     cJSON_AddStringToObject(obj, "owner", owner);
-    cJSON_AddStringToObject(obj, "name", item->name);
-    cJSON_AddStringToObject(obj, "kind", (item->kind == RESOURCE_DIR) ? "DIR" : "FILE");
-    cJSON_AddStringToObject(obj, "visibility", vis);
-    cJSON_AddNumberToObject(obj, "size", (double)item->size);
     cJSON_AddStringToObject(obj, "logical_path", path);
-    cJSON_AddNumberToObject(obj, "permissions", permissions);
     sqlite3_finalize(stmt);
     cJSON_AddItemToArray(ctx->items, obj);
     return RESULT_OK;
@@ -154,25 +138,9 @@ static Result dispatch_search(Client *c, SearchMode mode, const cJSON *args, cJS
         }
     }
 
-    int limit = 20;
-    const cJSON *lim = cJSON_GetObjectItemCaseSensitive(args, "limit");
-    if (lim != NULL) {
-        if (!cJSON_IsNumber(lim) || lim->valuedouble < 1 || lim->valuedouble > 50 ||
-            (int)lim->valuedouble != lim->valuedouble) {
-            return BAD_REQUEST;
-        }
-        limit = (int)lim->valuedouble;
-    }
-
-    int64_t after = 0;
-    const cJSON *cur = cJSON_GetObjectItemCaseSensitive(args, "after_id");
-    if (cur != NULL) {
-        if (!cJSON_IsNumber(cur) || cur->valuedouble < 0 ||
-            (int64_t)cur->valuedouble != cur->valuedouble) {
-            return BAD_REQUEST;
-        }
-        after = (int64_t)cur->valuedouble;
-    }
+    int limit;
+    int64_t after;
+    if (!page_args(args, 20, 50, &limit, &after)) return BAD_REQUEST;
 
     /* 2. Thực hiện truy vấn và gom các ứng viên được quyền xem vào mảng `items`. */
     *data = cJSON_CreateObject();
@@ -192,11 +160,7 @@ static Result dispatch_search(Client *c, SearchMode mode, const cJSON *args, cJS
     }
 
     /* 3. Ghi con trỏ trang kế tiếp (null khi đã quét hết). */
-    if (next > 0) {
-        cJSON_AddNumberToObject(*data, "next_after_id", (double)next);
-    } else {
-        cJSON_AddNullToObject(*data, "next_after_id");
-    }
+    add_next_cursor(*data, next);
     return RESULT_OK;
 }
 

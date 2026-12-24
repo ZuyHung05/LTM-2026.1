@@ -2,9 +2,10 @@
 #include "json_args.h"
 #include "../auth/auth_handlers.h"
 #include "../net/stream.h"
-#include "../resources/resource.h"
+#include "../permissions/acl_handlers.h"
 #include "../resources/resource_handlers.h"
 #include "../resources/search_handlers.h"
+#include "../transfer/manifest.h"
 #include "../transfer/transfer.h"
 #include "../utils/audit.h"
 #include <stdio.h>
@@ -123,72 +124,21 @@ static Result handle_ping(cJSON **data) {
 }
 
 /**
- * @brief Kiểm tra tên lệnh có thuộc nhóm thao tác tài nguyên/tìm kiếm hay không.
- *
- * @param[in] cmd  Tên lệnh dạng chuỗi C.
- * @return 1 nếu thuộc nhóm tài nguyên; 0 nếu không.
- */
-static int is_resource_cmd(const char *cmd) {
-    return strcmp(cmd, "SEARCH") == 0 || strcmp(cmd, "LIST_SHARED") == 0 ||
-           strcmp(cmd, "LIST_PUBLIC") == 0 || strcmp(cmd, "LIST") == 0 ||
-           strcmp(cmd, "CWD") == 0 || strcmp(cmd, "MKDIR") == 0 ||
-           strcmp(cmd, "RENAME") == 0 || strcmp(cmd, "DELETE") == 0 ||
-           strcmp(cmd, "MOVE") == 0 || strcmp(cmd, "COPY") == 0;
-}
-
-/**
- * @brief Kiểm tra tên lệnh có nằm trong danh sách lệnh hợp lệ của giao thức hay không.
- *
- * Dùng để tránh ghi chuỗi tùy ý của client (có thể chứa dữ liệu nhạy cảm gửi nhầm)
- * vào cột `action` của bảng `audit_logs`.
- *
- * @param[in] cmd  Chuỗi tên lệnh đọc từ JSON request.
- * @return 1 nếu `cmd` thuộc danh sách lệnh hợp lệ; 0 nếu là lệnh lạ.
- */
-static int is_known_command(const char *cmd) {
-    static const char *const known[] = {
-        "PING",           "REGISTER",       "LOGIN",          "LOGOUT",
-        "GET_PROFILE",    "UPDATE_PROFILE", "CHANGE_PASSWORD",
-        "CWD",            "LIST",           "MKDIR",          "RENAME",
-        "DELETE",         "MOVE",           "COPY",
-        "SEARCH",         "LIST_SHARED",    "LIST_PUBLIC",
-        "UPLOAD_BEGIN",   "DOWNLOAD_BEGIN", "FOLDER_BEGIN",   "MANIFEST_PAGE",
-        "FOLDER_END",     "GET_MANIFEST"
-    };
-    size_t count = sizeof(known) / sizeof(known[0]);
-    for (size_t i = 0; i < count; ++i) {
-        if (strcmp(cmd, known[i]) == 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/**
- * @brief Kiểm tra tên lệnh có thuộc nhóm truyền file/thư mục bàn giao qua `transfer.h` không.
- *
- * @param[in] cmd  Tên lệnh dạng chuỗi C.
- * @return 1 nếu là lệnh transfer; 0 nếu không.
- */
-static int is_transfer_cmd(const char *cmd) {
-    return strcmp(cmd, "UPLOAD_BEGIN") == 0 || strcmp(cmd, "DOWNLOAD_BEGIN") == 0 ||
-           strcmp(cmd, "FOLDER_BEGIN") == 0 || strcmp(cmd, "MANIFEST_PAGE") == 0 ||
-           strcmp(cmd, "FOLDER_END") == 0 || strcmp(cmd, "GET_MANIFEST") == 0;
-}
-
-/**
  * @brief Rẽ nhánh tên lệnh control tới đúng hàm `handle_*` tương ứng.
  *
  * Mỗi handler tự kiểm tra đăng nhập để lệnh không tồn tại vẫn trả `BAD_REQUEST`
  * ngay cả khi client chưa đăng nhập.
  *
- * @param[in,out] c     Kết nối client gửi lệnh.
- * @param[in]     cmd   Tên lệnh trích từ JSON request.
- * @param[in]     args  Object JSON tham số lệnh.
- * @param[out]    data  Con trỏ nhận object JSON kết quả (caller sở hữu).
+ * @param[in,out] c       Kết nối client gửi lệnh.
+ * @param[in]     cmd     Tên lệnh trích từ JSON request.
+ * @param[in]     args    Object JSON tham số lệnh.
+ * @param[out]    data    Con trỏ nhận object JSON kết quả (caller sở hữu).
+ * @param[out]    action  Nhận tên hành động chuẩn để ghi audit (`cmd` hoặc `"UNKNOWN_COMMAND"`).
  * @return Mã `Result` của handler tương ứng, hoặc `BAD_REQUEST` nếu lệnh chưa hỗ trợ.
  */
-static Result run_command(Client *c, const char *cmd, const cJSON *args, cJSON **data) {
+static Result run_command(Client *c, const char *cmd, const cJSON *args, cJSON **data,
+                          const char **action) {
+    *action = cmd;
     if (strcmp(cmd, "PING") == 0) return handle_ping(data);
     if (strcmp(cmd, "REGISTER") == 0) return handle_register(c, args, data);
     if (strcmp(cmd, "LOGIN") == 0) return handle_login(c, args, data);
@@ -206,6 +156,16 @@ static Result run_command(Client *c, const char *cmd, const cJSON *args, cJSON *
     if (strcmp(cmd, "SEARCH") == 0) return handle_search(c, args, data);
     if (strcmp(cmd, "LIST_SHARED") == 0) return handle_list_shared(c, args, data);
     if (strcmp(cmd, "LIST_PUBLIC") == 0) return handle_list_public(c, args, data);
+    if (strcmp(cmd, "GET_ACL") == 0) return handle_get_acl(c, args, data);
+    if (strcmp(cmd, "SET_VISIBILITY") == 0) return handle_set_visibility(c, args, data);
+    if (strcmp(cmd, "GRANT") == 0) return handle_grant(c, args, data);
+    if (strcmp(cmd, "REVOKE") == 0) return handle_revoke(c, args, data);
+    if (strcmp(cmd, "UPLOAD_BEGIN") == 0) return handle_upload_begin(c, args, data);
+    if (strcmp(cmd, "DOWNLOAD_BEGIN") == 0) return handle_download_begin(c, args, data);
+    if (strcmp(cmd, "CANCEL") == 0) return handle_cancel(c, args, data);
+    if (strcmp(cmd, "MANIFEST_PAGE") == 0) return handle_manifest_page(c, args, data);
+    if (strcmp(cmd, "GET_MANIFEST") == 0) return handle_get_manifest(c, args, data);
+    *action = "UNKNOWN_COMMAND";
     return BAD_REQUEST;
 }
 
@@ -222,11 +182,7 @@ int command_dispatch(Client *c, const Frame *f) {
         return -1;
     }
     if (f->type == FILE_DATA || f->type == FILE_END) {
-        transfer_on_frame(c, f);
-        return 0;
-    }
-    if (f->type != REQUEST) {
-        return command_respond(c, INVALID_STATE, NULL);
+        return transfer_on_frame(c, f);
     }
 
     /* 2. Copy payload thêm '\0' rồi parse JSON request {cmd, args}. */
@@ -249,21 +205,11 @@ int command_dispatch(Client *c, const Frame *f) {
         return command_respond(c, BAD_REQUEST, NULL);
     }
 
-    /* 3. Xử lý các lệnh transfer hoặc chặn lệnh thường khi đang có transfer. */
+    /* 3. Đang truyền file thì chỉ nhận CANCEL và LOGOUT. */
     const char *cmd = cmd_item->valuestring;
-    const char *audit_cmd = is_known_command(cmd) ? cmd : "UNKNOWN_COMMAND";
-    if (is_transfer_cmd(cmd)) {
-        if (!c->authenticated) {
-            record_audit(0, audit_cmd, 0, UNAUTHENTICATED, NULL);
-            cJSON_Delete(json);
-            return command_respond(c, UNAUTHENTICATED, NULL);
-        }
-        transfer_on_frame(c, f);
-        cJSON_Delete(json);
-        return 0;
-    }
-    if (c->transfer != NULL && strcmp(cmd, "LOGOUT") != 0) {
-        record_audit(c->user_id, audit_cmd, 0, INVALID_STATE, NULL);
+    if (c->transfer != NULL && strcmp(cmd, "LOGOUT") != 0 &&
+        strcmp(cmd, "CANCEL") != 0) {
+        record_audit(c->user_id, "INVALID_REQUEST", 0, INVALID_STATE, NULL);
         cJSON_Delete(json);
         return command_respond(c, INVALID_STATE, NULL);
     }
@@ -274,7 +220,8 @@ int command_dispatch(Client *c, const Frame *f) {
     json_id(cJSON_GetObjectItemCaseSensitive(args, "id"), &res_id);
 
     cJSON *data = NULL;
-    Result r = run_command(c, cmd, args, &data);
+    const char *action = NULL;
+    Result r = run_command(c, cmd, args, &data, &action);
 
     /* COPY chạy nhiều lượt trong event loop nên chưa ghi audit hay trả RESPONSE ngay. */
     if (strcmp(cmd, "COPY") == 0 && r == RESULT_OK && c->copy_job != NULL) {
@@ -287,7 +234,7 @@ int command_dispatch(Client *c, const Frame *f) {
     if (actor == 0 && c->user_id > 0) {
         actor = c->user_id;
     }
-    if (res_id == 0 && data != NULL && is_resource_cmd(cmd)) {
+    if (strcmp(cmd, "MKDIR") == 0 && r == RESULT_OK) {
         json_id(cJSON_GetObjectItemCaseSensitive(data, "id"), &res_id);
     }
     if (strcmp(cmd, "REGISTER") == 0 && r == RESULT_OK && data != NULL) {
@@ -295,39 +242,55 @@ int command_dispatch(Client *c, const Frame *f) {
         json_id(cJSON_GetObjectItemCaseSensitive(data, "root_id"), &res_id);
     }
     if (strcmp(cmd, "PING") != 0) {
-        record_audit(actor, audit_cmd, res_id, r, NULL);
+        record_audit(actor, action, res_id, r, NULL);
     }
 
-    /* 6. Trả RESPONSE (ghi rõ nếu DELETE đã xóa metadata nhưng unlink blob lỗi). */
-    int deleted_metadata = 0;
-    if (strcmp(cmd, "DELETE") == 0 && r == IO_ERROR && res_id > 0) {
-        Resource check;
-        deleted_metadata = (resource_get(res_id, &check) == NOT_FOUND);
-    }
+    /* 6. Trả RESPONSE. */
     cJSON_Delete(json);
-    if (deleted_metadata) {
-        return respond_detail(c, r, data, "metadata đã xóa; lỗi xóa blob");
-    }
     return command_respond(c, r, data);
 }
 
 /**
- * @brief Ghi audit và gửi RESPONSE cuối cùng khi lệnh COPY kết thúc hoặc lỗi.
+ * @brief Ghi nhật ký audit cho thao tác kết thúc sau nhiều lượt `select()` (COPY, UPLOAD, DOWNLOAD).
  *
- * @param[in,out] c           Kết nối client sở hữu lệnh COPY.
- * @param[in]     result      Mã kết quả cuối cùng của COPY.
- * @param[in]     created_id  ID mục mới tạo (dùng khi `result == RESULT_OK`).
+ * @param[in] c            Kết nối client thực hiện thao tác.
+ * @param[in] action       Tên thao tác (`"COPY"`, `"UPLOAD"`, `"DOWNLOAD"`).
+ * @param[in] resource_id  ID tài nguyên liên quan (0 để lưu SQL NULL).
+ * @param[in] result       Mã kết quả cuối cùng của thao tác.
+ */
+void command_audit(Client *c, const char *action, int64_t resource_id, Result result) {
+    record_audit(c->user_id, action, resource_id, result, NULL);
+}
+
+/**
+ * @brief Ghi audit và gửi RESPONSE cuối cho COPY, UPLOAD hoặc DOWNLOAD bị lỗi.
+ *
+ * @param[in,out] c       Kết nối client nhận RESPONSE cuối.
+ * @param[in]     action  Tên thao tác ghi audit (`"COPY"`, `"UPLOAD"`, `"DOWNLOAD"`).
+ * @param[in]     result  Mã kết quả cuối cùng.
+ * @param[in]     id      ID tài nguyên tạo ra hoặc liên quan; 0 nếu không có.
  * @return 0 nếu xếp RESPONSE thành công; -1 nếu lỗi bộ nhớ hoặc hàng đợi gửi đầy.
  */
-int command_copy_finished(Client *c, Result result, int64_t created_id) {
-    int64_t audit_id = (result == RESULT_OK) ? created_id : c->copy_source_id;
-    record_audit(c->user_id, "COPY", audit_id, result, NULL);
-
+int command_transfer_finished(Client *c, const char *action, Result result, int64_t id) {
+    command_audit(c, action, id, result);
     cJSON *data = NULL;
     if (result == RESULT_OK) {
         data = cJSON_CreateObject();
-        cJSON_AddNumberToObject(data, "id", (double)created_id);
+        cJSON_AddNumberToObject(data, "id", (double)id);
     }
-    c->copy_source_id = 0;
     return command_respond(c, result, data);
+}
+
+/**
+ * @brief Kết thúc lệnh COPY: thành công thì ghi audit/trả ID bản mới, lỗi thì ghi audit ID nguồn.
+ *
+ * @param[in,out] c           Kết nối client sở hữu lệnh COPY.
+ * @param[in]     result      Mã kết quả cuối cùng của job COPY.
+ * @param[in]     created_id  ID tài nguyên mới tạo (dùng khi `result == RESULT_OK`).
+ * @return 0 nếu xếp RESPONSE thành công; -1 nếu phải đóng kết nối.
+ */
+int command_copy_finished(Client *c, Result result, int64_t created_id) {
+    int64_t id = (result == RESULT_OK) ? created_id : c->copy_source_id;
+    c->copy_source_id = 0;
+    return command_transfer_finished(c, "COPY", result, id);
 }

@@ -66,8 +66,8 @@ Result resource_search(SearchMode mode, int64_t user_id, const char *query,
         if (r != RESULT_OK) return r;
     }
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) return IO_ERROR;
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) return IO_ERROR;
     int col = 1;
     if (mode == SEARCH_NAME) sqlite3_bind_text(stmt, col++, pattern, -1, SQLITE_TRANSIENT);
     if (mode == SEARCH_SHARED) {

@@ -115,3 +115,36 @@ void db_close(void) {
         conn = NULL;
     }
 }
+
+/**
+ * @brief Biên dịch câu lệnh SQL dùng kết nối SQLite chung của server.
+ *
+ * Caller sở hữu statement trả về và phải gọi `sqlite3_finalize()` (hoặc `db_finish_write()`).
+ *
+ * @param[in] sql  Câu lệnh SQL kết thúc `'\0'`.
+ * @return Con trỏ `sqlite3_stmt*` khi biên dịch thành công; NULL nếu lỗi (đã in stderr).
+ */
+sqlite3_stmt *db_prepare(const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "SQLite prepare error: %s\n", sqlite3_errmsg(conn));
+        return NULL;
+    }
+    return stmt;
+}
+
+/**
+ * @brief Thực thi một câu ghi SQLite đơn (INSERT/UPDATE/DELETE) rồi luôn giải phóng `stmt`.
+ *
+ * Hàm tiếp nhận quyền sở hữu `stmt` và tự gọi `sqlite3_finalize(stmt)` trên mọi nhánh.
+ *
+ * @param[in] stmt  Statement đã bind đủ tham số (không được NULL).
+ * @return RESULT_OK nếu `SQLITE_DONE`; CONFLICT nếu vi phạm ràng buộc; IO_ERROR nếu lỗi khác.
+ */
+Result db_finish_write(sqlite3_stmt *stmt) {
+    int step = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (step == SQLITE_DONE) return RESULT_OK;
+    if (step == SQLITE_CONSTRAINT) return CONFLICT;
+    return IO_ERROR;
+}

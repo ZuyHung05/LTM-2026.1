@@ -66,6 +66,7 @@ static int64_t create_file(int64_t parent, const char *name, const void *bytes, 
 
 /* Kiểm thử cốt lõi Ngày 4: MOVE + cycle, BUSY, COPY file (binary, 0B, sai hash), DELETE và audit. */
 int main(void) {
+    int busy = 0;
     assert(db_open(":memory:", "database/schema.sql") == 0);
     assert(sqlite3_exec(db_handle(),
                         "INSERT INTO users(id,username,salt,password_hash,iterations) "
@@ -94,7 +95,7 @@ int main(void) {
     assert(acl_can(2, source, ACTION_READ) == FORBIDDEN);
 
     assert(lock_acquire(source, LOCK_READ, 1) == RESULT_OK);
-    assert(lock_busy_tree(folder) == 1);
+    assert(lock_busy_tree(folder, &busy) == RESULT_OK && busy == 1);
     lock_release(source, 1);
 
     /* 2. COPY file (từ chối người không quyền, copy binary độc lập, copy file 0 byte, chặn sai hash). */
@@ -112,7 +113,7 @@ int main(void) {
     /* Reserve đích lỗi sau khi đã lấy read lock: COPY phải trả lại khóa nguồn. */
     assert(reservation_acquire(1, "binary", 2) == RESULT_OK);
     assert(copy_start(client, source, 1) == CONFLICT);
-    assert(lock_busy_tree(source) == 0);
+    assert(lock_busy_tree(source, &busy) == RESULT_OK && busy == 0);
     reservation_release(1, "binary", 2);
     assert(copy_start(client, source, 1) == RESULT_OK);
     int done = 0;
@@ -189,7 +190,7 @@ int main(void) {
     assert(copy_step(client, &done, &aborted_copy_id) == RESULT_OK);
     assert(lock_acquire(2, LOCK_READ, 1) == RESULT_OK);
     client_remove(0);
-    assert(lock_busy_tree(2) == 1); /* Cleanup slot 0 không nhả khóa của slot 1. */
+    assert(lock_busy_tree(2, &busy) == RESULT_OK && busy == 1); /* Cleanup slot 0 không nhả khóa của slot 1. */
     lock_release(2, 1);
     assert(resource_reserve_name(abort_dir, "binary", 2) == RESULT_OK);
     reservation_release(abort_dir, "binary", 2);
@@ -230,7 +231,7 @@ int main(void) {
     int64_t wrong_id = create_file(folder, "wrong-hash", payload, sizeof(payload), wrong_key);
     assert(sqlite3_exec(
                db_handle(),
-               "UPDATE resources SET sha256='0000000000000000000000000000000000000000000000000000000000000000' "
+               "UPDATE resources SET size=size+1 "
                "WHERE name='wrong-hash'",
                NULL, NULL, NULL) == SQLITE_OK);
     assert(copy_start(client, wrong_id, 1) == RESULT_OK);

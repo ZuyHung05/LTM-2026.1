@@ -41,3 +41,38 @@ int optional_id(const cJSON *args, const char *key, int64_t fallback, int64_t *o
     }
     return json_id(item, out);
 }
+
+/**
+ * @brief Đọc và kiểm tra cặp tham số phân trang `limit` (1..`max_limit`) và `after_id` (>= 0).
+ *
+ * Nếu client không truyền `limit` sẽ dùng `default_limit`; không truyền `after_id` sẽ dùng 0.
+ *
+ * @param[in]  args           Object JSON tham số lệnh.
+ * @param[in]  default_limit  Giá trị mặc định cho `limit`.
+ * @param[in]  max_limit      Giới hạn trên hợp lệ của `limit`.
+ * @param[out] limit          Con trỏ nhận giá trị `limit` đã xác thực (thuộc caller).
+ * @param[out] after_id       Con trỏ nhận cursor `after_id` >= 0 (thuộc caller).
+ * @return 1 nếu cả hai tham số hợp lệ; 0 nếu sai kiểu, là số thập phân hoặc vượt khoảng.
+ */
+int page_args(const cJSON *args, int default_limit, int max_limit, int *limit,
+              int64_t *after_id) {
+    int64_t n = default_limit;
+    if (!optional_id(args, "limit", default_limit, &n) || n > max_limit) return 0;
+    *limit = (int)n;
+
+    const cJSON *after = cJSON_GetObjectItemCaseSensitive(args, "after_id");
+    *after_id = 0;
+    if (after == NULL || (cJSON_IsNumber(after) && after->valuedouble == 0)) return 1;
+    return json_id(after, after_id);
+}
+
+/**
+ * @brief Ghi trường `next_after_id` vào object `data` (số dương hoặc `null` khi hết trang).
+ *
+ * @param[in,out] data  Object JSON kết quả trang hiện tại.
+ * @param[in]     next  ID cursor của trang kế tiếp (<= 0 nghĩa là không còn trang sau).
+ */
+void add_next_cursor(cJSON *data, int64_t next) {
+    if (next > 0) cJSON_AddNumberToObject(data, "next_after_id", (double)next);
+    else cJSON_AddNullToObject(data, "next_after_id");
+}

@@ -9,6 +9,7 @@
 /* Kiểm tương tác SQLite resource/ACL/reservation/lock không cần server TCP.
  * Đầu vào không có; trả 0 khi tất cả assertion qua, abort khi sai. */
 int main(void) {
+    int busy = 0;
     assert(db_open(":memory:", "../server/database/schema.sql") == 0);
     sqlite3 *db = db_handle();
     /* Bước 1: tạo hai user/root như trạng thái sau REGISTER. */
@@ -56,10 +57,10 @@ int main(void) {
     assert(lock_acquire(dir, LOCK_READ, 0) == RESULT_OK);
     assert(lock_acquire(dir, LOCK_READ, 1) == RESULT_OK);
     assert(lock_acquire(dir, LOCK_WRITE, 2) == BUSY);
-    assert(lock_busy_tree(1));
+    assert(lock_busy_tree(1, &busy) == RESULT_OK && busy);
     lock_release_client(0);
     lock_release_client(1);
-    assert(!lock_busy_tree(1));
+    assert(lock_busy_tree(1, &busy) == RESULT_OK && !busy);
     assert(resource_reserve_name(1, "new", 1) == RESULT_OK);
     lock_release_client(1);
     db_close();

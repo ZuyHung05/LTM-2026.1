@@ -52,7 +52,7 @@ void client_remove(int index) {
             fprintf(stderr, "Audit failed: action=COPY code=IO_ERROR\n");
         copy_cleanup(&clients[index]);
     }
-    transfer_cleanup(&clients[index]);
+    transfer_abort(&clients[index]);
     lock_release_client(index);
 
     if (clients[index].fd >= 0) {

@@ -24,9 +24,8 @@ static Result visit_node(int64_t id, int parent_index, int depth, TreeSnapshot *
     out->count++;
     if (out->entries[index].resource.kind != RESOURCE_DIR) return RESULT_OK;
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "SELECT id FROM resources WHERE parent_id=? ORDER BY id",
-                           -1, &stmt, NULL) != SQLITE_OK) return IO_ERROR;
+    sqlite3_stmt *stmt = db_prepare("SELECT id FROM resources WHERE parent_id=? ORDER BY id");
+    if (stmt == NULL) return IO_ERROR;
     sqlite3_bind_int64(stmt, 1, id);
     int step;
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {

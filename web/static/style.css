@@ -1,0 +1,15 @@
+body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 1100px; padding: 16px; color: #222; }
+header, nav, #folder-actions { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+header h1 { margin: 0 auto 0 0; font-size: 24px; }
+nav form { margin-left: auto; }
+#login-form { max-width: 320px; margin: 80px auto; display: grid; gap: 12px; }
+[hidden] { display: none !important; }
+button, .button, input, select { font: inherit; padding: 6px 12px; border: 1px solid #bbb; border-radius: 6px; background: #fff; }
+button, .button { cursor: pointer; }
+button:hover, .button:hover, nav button.active { background: #e8f0fe; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid #ddd; overflow-wrap: anywhere; }
+td button { padding: 2px 8px; margin: 2px; }
+progress { width: 240px; }
+#message { position: fixed; bottom: 12px; left: 16px; background: #222; color: #fff; padding: 8px 16px; border-radius: 6px; }
+#message:empty { display: none; }

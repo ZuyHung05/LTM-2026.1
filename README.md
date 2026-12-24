@@ -1,58 +1,72 @@
 # IT4062 — File Server nhóm 6
 
-Hưng: nền mạng/resource/auth/CRUD. Hoàng: ACL/transfer/Web. Server C dùng TCP non-blocking, `select()`, TLP và SQLite. Core hiện có `PING`, auth/profile (`REGISTER`, `LOGIN` kèm giới hạn 5 lần sai/kết nối, `LOGOUT`, `GET_PROFILE`, `UPDATE_PROFILE`, `CHANGE_PASSWORD`), `LIST`/`CWD`, CRUD cây (tối đa 5000 node, 64 tầng), `COPY` file/thư mục, `SEARCH` (rút gọn đường dẫn dài `/...`), `LIST_SHARED`, `LIST_PUBLIC` và audit (lọc lệnh lạ thành `UNKNOWN_COMMAND`). ACL tối thiểu đã có; transfer hook vẫn nối qua stub tạm của Hoàng (`compat/hoang_transfer_stub.c`).
+File Server TCP viết bằng C trên Linux (non-blocking `select()`, giao thức nhị phân TLP 5-byte, SQLite, OpenSSL PBKDF2/SHA-256, cJSON), đi kèm client C dòng lệnh và cầu nối Web (Flask + HTML/CSS/JS).
+
+## Tính năng đã có
+
+- **Mạng & giao thức TLP:** TCP non-blocking + `select()`, tối đa 30 kết nối đồng thời, xử lý split/coalesce, partial send/recv, backpressure, dọn kết nối khi EOF/SIGINT/SIGTERM.
+- **Tài khoản & phiên:** `REGISTER`, `LOGIN` (giới hạn 5 lần sai/kết nối), `LOGOUT`, `GET_PROFILE`, `UPDATE_PROFILE`, `CHANGE_PASSWORD`; băm mật khẩu PBKDF2-HMAC-SHA256 100.000 vòng + salt 16 byte.
+- **Quản lý file & thư mục:** `LIST` (tối đa 20 mục/trang), `CWD`, `MKDIR`, `RENAME`, `DELETE` đệ quy, `MOVE` (chống chu trình), `COPY` file/thư mục bất đồng bộ theo khúc 64 KiB, `SEARCH` (rút gọn đường dẫn dài `/...`), `LIST_SHARED`, `LIST_PUBLIC`.
+- **Phân quyền ACL:** `GET_ACL`, `SET_VISIBILITY` (`PRIVATE`/`SHARED`/`PUBLIC`), `GRANT`, `REVOKE` (hỗ trợ `recursive: true` trong một transaction), kiểm quyền `r/w/x` và duyệt cha.
+- **Truyền file & thư mục:** `UPLOAD_BEGIN`/`DOWNLOAD_BEGIN`/`FILE_DATA`/`FILE_END`/`CANCEL` streaming 64 KiB kiểm SHA-256, khóa đọc `BUSY` chống xóa/sửa khi đang tải; `MANIFEST_PAGE`/`GET_MANIFEST` hỗ trợ cây thư mục và thư mục rỗng.
+- **Audit log:** ghi nhật ký vào bảng `audit_logs` trong SQLite, lọc lệnh lạ thành `UNKNOWN_COMMAND`, không ghi mật khẩu/payload.
+- **Client C & Giao diện Web:** CLI trong `client/client.c` và Web app trong `web/` (stream trực tiếp file lớn, upload/download thư mục qua File System Access API trên Chrome/Edge).
 
 ## Build và chạy trên Ubuntu/WSL
 
 ```bash
 sudo apt update
-sudo apt install build-essential pkg-config libcjson-dev libsqlite3-dev libssl-dev python3
-make -C server
-./server/file_server 1234
+sudo apt install build-essential pkg-config libcjson-dev libsqlite3-dev libssl-dev python3 python3-venv
+make -C server && ./server/file_server 5500 metadata.db
 ```
 
-Terminal khác chạy test (test tự mở server ở port tạm):
+Chạy client C dòng lệnh (hỗ trợ `PING`, `REGISTER`, `LOGIN`, `LOGOUT`, `GET_PROFILE`, `UPDATE_PROFILE <tên>`, `CHANGE_PASSWORD <cũ> <mới>`, `LIST`, `CWD`, `MKDIR`, `RENAME`, `MOVE`, `COPY`, `DELETE`, `SEARCH`, `LIST_SHARED`, `LIST_PUBLIC`, `GET_ACL`, `SET_VISIBILITY`, `GRANT`, `REVOKE`, `UPLOAD <path>`, `DOWNLOAD <id> <path>`, `QUIT`):
 
 ```bash
-make -C server test
+./server/client 127.0.0.1 5500
+```
+
+> Lưu ý: lệnh `GRANT` và `REVOKE` trên client C dòng lệnh chỉ áp dụng cho **một mục** (không đệ quy). Để áp dụng cho cả thư mục con, dùng giao diện Web hoặc gửi `recursive: true` qua TLP.
+
+Chạy giao diện Web (trên trình duyệt Chrome/Edge mở `http://127.0.0.1:8080`):
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r web/requirements.txt
+.venv/bin/python web/app.py 127.0.0.1 5500 8080     # mở http://127.0.0.1:8080
+```
+
+Chạy toàn bộ bộ test C và Python (gồm cả test Web nếu dùng `.venv`):
+
+```bash
+PATH="$PWD/.venv/bin:$PATH" make -C server test
 make -C server clean
 ```
 
-Test thủ công COPY nội bộ với blob thật `2 GiB + 1 byte` (cần ít nhất khoảng 4.5 GiB trống cho nguồn và bản sao; chọn filesystem có đủ dung lượng, tránh `/tmp` dạng tmpfs):
+Xem 20 dòng nhật ký audit mới nhất khi demo:
+
+```bash
+sqlite3 metadata.db "SELECT a.created_at, u.username, a.action, a.resource_id, a.result FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 20;"
+```
+
+Test thủ công COPY nội bộ với blob thật `2 GiB + 1 byte` (cần tối thiểu ~4.5 GiB trống, tránh `/tmp` dạng tmpfs):
 
 ```bash
 make -C server
 python3 tests/manual_copy_large.py --temp-dir /duong/dan/co-du-dung-luong
 ```
 
-Script ghi byte thật, đối chiếu byte count/SHA-256 hai blob, dung lượng cấp phát, RSS của server và PING RTT khi COPY. Đây là phép thử COPY nội bộ, không phải T05 upload/download 30 GB.
-
-CLI: `./server/file_server [port] [db_path] [schema_path]`. Mặc định port 1234, DB `file_server.db` trong thư mục làm việc, schema cạnh file thực thi (`server/database/schema.sql`). DB tạo lúc khởi động và giữ tài khoản qua restart. Server bind IPv4 INADDR_ANY, tối đa 30 TCP slots. SIGINT/SIGTERM dừng server và đóng socket; thao tác auth/resource ghi vào `audit_logs`.
-
-Xem 20 dòng nhật ký audit mới nhất khi demo:
-
-```bash
-sqlite3 file_server.db "SELECT a.created_at, u.username, a.action, a.resource_id, a.result FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 20;"
-```
-
-Mặc định Makefile link `server/compat/hoang_transfer_stub.c`: frame upload/download trả `INVALID_STATE`, không báo hoàn tất giả. Khi Hoàng bàn giao implementation thật cùng contract `transfer.h`, chọn rõ source khi build:
-
-```bash
-make -C server clean
-make -C server TRANSFER_SOURCE=transfer/transfer.c
-```
-
-Chạy lại `make -C server test` với cùng `TRANSFER_SOURCE` để kiểm tích hợp; test C `test_day4` vẫn dùng stub riêng cho fixture. Các test hiện tại xác nhận core qua TCP/SQLite/blob thật, chưa xác nhận upload/download hoặc Web thật.
+CLI server: `./server/file_server [port] [db_path] [schema_path]` (mặc định port `1234`, DB `file_server.db`, schema cạnh file thực thi `server/database/schema.sql`).
 
 ## Cấu trúc
 
-- `server/`: server C, schema SQLite và các module nghiệp vụ.
-- `tests/`: unit test, TCP integration test và phép thử COPY file lớn chạy thủ công.
-- [docs/protocol.md](docs/protocol.md): contract TLP, lệnh, quyền và lỗi.
-- [AGENTS.md](AGENTS.md) và [kế hoạch 10 ngày](IT4062_Nhom6_File_Server_Plan_10_ngay.md): quy tắc và phân công dự án.
-
-`make -C server test` chạy được từ bản clone sạch. Phần transfer thật và TCP client/bridge của Hoàng chưa có trong repo.
+- `server/`: server C (`main.c`, `io/`, `net/`, `protocol/`, `database/`, `auth/`, `resources/`, `permissions/`, `copy/`, `transfer/`, `utils/`).
+- `client/`: client C dòng lệnh (`client/client.c`).
+- `web/`: cầu nối HTTP–TCP Flask (`app.py`, `tcp_client.py`) và giao diện HTML/CSS/JS (`static/`).
+- `tests/`: 7 bộ unit test C, tích hợp TCP/transfer/Web bằng Python và script đo COPY file lớn.
+- [docs/protocol.md](docs/protocol.md): đặc tả giao thức TLP, lệnh, quyền và mã lỗi.
+- [AGENTS.md](AGENTS.md): quy chuẩn code C và Doxygen tiếng Việt.
 
 ## Tham khảo
 
-Khung socket/select/client/queue tham khảo dự án học tập [MaiMinhQuan/IT4062-file-sharing](https://github.com/MaiMinhQuan/IT4062-file-sharing). Code TLP, SQLite/auth và dispatcher được viết cho nhóm 6 theo kế hoạch 10 ngày.
+Khung socket/`select`/client/queue tham khảo dự án học tập [MaiMinhQuan/IT4062-file-sharing](https://github.com/MaiMinhQuan/IT4062-file-sharing). Giao thức TLP, SQLite, auth, ACL, transfer/manifest, client C và Web bridge được xây dựng cho nhóm 6.
