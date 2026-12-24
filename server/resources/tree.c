@@ -3,7 +3,17 @@
 #include "../database/db.h"
 #include <sqlite3.h>
 
-/* Thêm một nút rồi duyệt con trong SQLite; dừng trước khi vượt giới hạn. */
+/**
+ * @brief Duyệt đệ quy DFS một nút và các con trong SQLite theo thứ tự cha trước con.
+ *
+ * Dừng ngay và trả `TOO_LARGE` trước khi vượt `TREE_DEPTH_MAX` hoặc `TREE_MAX`.
+ *
+ * @param[in]     id            ID tài nguyên hiện tại cần nạp vào snapshot.
+ * @param[in]     parent_index  Chỉ số nút cha trong `out->entries` (-1 ở gốc).
+ * @param[in]     depth         Độ sâu hiện tại (bắt đầu từ 1 ở gốc).
+ * @param[in,out] out           Snapshot tích lũy các mục đã duyệt (thuộc caller, cấp trên heap).
+ * @return RESULT_OK khi duyệt xong nhánh; TOO_LARGE khi vượt giới hạn; NOT_FOUND hoặc IO_ERROR khi lỗi DB.
+ */
 static Result visit_node(int64_t id, int parent_index, int depth, TreeSnapshot *out) {
     if (depth > TREE_DEPTH_MAX || out->count >= TREE_MAX) return TOO_LARGE;
 
@@ -28,7 +38,15 @@ static Result visit_node(int64_t id, int parent_index, int depth, TreeSnapshot *
     return r;
 }
 
-/* Chụp toàn bộ cây nhỏ để kiểm quyền trước khi sửa và để COPY không bỏ sót con. */
+/**
+ * @brief Chụp toàn bộ cây con bắt đầu từ `root_id` theo thứ tự cha trước con.
+ *
+ * Caller phải cấp phát `out` trên heap (`malloc`) vì kích thước struct lớn theo `TREE_MAX`.
+ *
+ * @param[in]  root_id  ID tài nguyên gốc cần chụp cây.
+ * @param[out] out      Vùng nhớ nhận snapshot cây (thuộc caller).
+ * @return RESULT_OK khi chụp đủ; BAD_REQUEST nếu `out == NULL`; TOO_LARGE, NOT_FOUND hoặc IO_ERROR.
+ */
 Result tree_snapshot(int64_t root_id, TreeSnapshot *out) {
     if (out == NULL) return BAD_REQUEST;
     out->count = 0;

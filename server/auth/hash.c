@@ -3,7 +3,15 @@
 #include <openssl/rand.h>
 #include <string.h>
 
-/* Sinh salt ngẫu nhiên 16 byte và băm mật khẩu ra 32 byte bằng PBKDF2-SHA256 (dùng khi REGISTER). */
+/**
+ * @brief Sinh salt ngẫu nhiên 16 byte (`RAND_bytes`) và băm mật khẩu 32 byte bằng PBKDF2-HMAC-SHA256.
+ *
+ * @param[in]  password  Chuỗi mật khẩu thuần cần băm.
+ * @param[in]  length    Độ dài mật khẩu tính theo byte.
+ * @param[out] salt      Mảng `SALT_LEN` byte nhận salt ngẫu nhiên (thuộc caller).
+ * @param[out] hash      Mảng `HASH_LEN` byte nhận digest kết quả (thuộc caller).
+ * @return 0 nếu sinh salt và băm thành công; -1 nếu OpenSSL trả lỗi.
+ */
 int password_create(const char *password, size_t length, uint8_t salt[SALT_LEN],
                     uint8_t hash[HASH_LEN]) {
     if (RAND_bytes(salt, SALT_LEN) != 1) {
@@ -16,7 +24,16 @@ int password_create(const char *password, size_t length, uint8_t salt[SALT_LEN],
     return 0;
 }
 
-/* Băm lại mật khẩu đăng nhập theo salt/iterations lấy từ DB rồi so sánh (1=khớp, 0=sai, -1=lỗi). */
+/**
+ * @brief Băm lại mật khẩu theo `salt`/`iterations` đã lưu rồi so sánh với `hash`.
+ *
+ * @param[in] password    Chuỗi mật khẩu cần kiểm tra.
+ * @param[in] length      Độ dài mật khẩu tính theo byte.
+ * @param[in] salt        Salt `SALT_LEN` byte đọc từ SQLite.
+ * @param[in] hash        Hash `HASH_LEN` byte đọc từ SQLite.
+ * @param[in] iterations  Số vòng lặp PBKDF2 (phải >= 1).
+ * @return 1 nếu mật khẩu khớp; 0 nếu sai; -1 nếu tham số hoặc OpenSSL lỗi.
+ */
 int password_verify(const char *password, size_t length, const uint8_t salt[SALT_LEN],
                     const uint8_t hash[HASH_LEN], int iterations) {
     if (iterations < 1) {

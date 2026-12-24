@@ -5,7 +5,12 @@
 /* 1 kết nối SQLite dùng chung cho toàn bộ server (single-thread). */
 static sqlite3 *conn = NULL;
 
-/* Đọc toàn bộ file schema.sql vào chuỗi C (caller tự free). */
+/**
+ * @brief Đọc toàn bộ nội dung tệp văn bản vào vùng nhớ heap kết thúc bằng `'\0'`.
+ *
+ * @param[in] path  Đường dẫn tới tệp cần đọc (vd: `database/schema.sql`).
+ * @return Con trỏ chuỗi mới cấp phát (caller tự `free`), hoặc NULL nếu mở/đọc lỗi.
+ */
 static char *read_file_text(const char *path) {
     FILE *f = fopen(path, "rb");
     if (f == NULL) {
@@ -32,7 +37,11 @@ static char *read_file_text(const char *path) {
     return buf;
 }
 
-/* Kiểm tra bảng `users` đã có trong DB chưa (1 = đã có, 0 = DB mới). */
+/**
+ * @brief Kiểm tra bảng `users` đã tồn tại trong cơ sở dữ liệu SQLite hiện tại chưa.
+ *
+ * @return 1 nếu bảng đã tồn tại; 0 nếu là DB mới; -1 nếu truy vấn SQLite lỗi.
+ */
 static int has_users_table(void) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'";
@@ -45,7 +54,13 @@ static int has_users_table(void) {
     return found;
 }
 
-/* Mở SQLite; nếu là DB mới chưa có bảng thì chạy schema.sql để tạo bảng. */
+/**
+ * @brief Mở kết nối SQLite dùng chung, bật `PRAGMA foreign_keys = ON` và nạp schema nếu DB mới.
+ *
+ * @param[in] path         Đường dẫn file DB SQLite (hoặc `":memory:"`).
+ * @param[in] schema_path  Đường dẫn file `schema.sql` để khởi tạo khi DB chưa có bảng.
+ * @return 0 nếu mở và sẵn sàng thành công; -1 nếu mở DB, bật FK hoặc chạy schema thất bại.
+ */
 int db_open(const char *path, const char *schema_path) {
     if (sqlite3_open(path, &conn) != SQLITE_OK) {
         fprintf(stderr, "SQLite open error: %s\n", sqlite3_errmsg(conn));
@@ -84,10 +99,16 @@ int db_open(const char *path, const char *schema_path) {
     return 0;
 }
 
-/* Trả về kết nối SQLite đang mở cho auth/resource/acl/audit dùng chung. */
+/**
+ * @brief Trả về con trỏ kết nối SQLite dùng chung cho toàn bộ các module nghiệp vụ.
+ *
+ * @return Con trỏ `sqlite3*` đang mở (thuộc quyền quản lý của `db.c`), hoặc NULL nếu chưa mở.
+ */
 sqlite3 *db_handle(void) { return conn; }
 
-/* Đóng kết nối SQLite khi tắt server. */
+/**
+ * @brief Đóng kết nối SQLite dùng chung và đặt lại con trỏ về NULL.
+ */
 void db_close(void) {
     if (conn != NULL) {
         sqlite3_close(conn);

@@ -4,6 +4,7 @@
 #include "../server/resources/locks.h"
 #include <assert.h>
 #include <sqlite3.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 /* Tạo cây thật trong SQLite rồi kiểm snapshot và khóa cha/con. */
@@ -38,11 +39,14 @@ int main(void) {
     lock_release_client(1);
     lock_release_client(2);
 
-    /* Một cây quá 1024 node phải bị từ chối trước khi caller sửa metadata. */
-    assert(sqlite3_exec(db_handle(),
-        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1022) "
-        "INSERT INTO resources(owner_id,parent_id,name,kind) "
-        "SELECT 1,1,'extra'||x,'DIR' FROM n", NULL, NULL, NULL) == SQLITE_OK);
+    /* Một cây quá TREE_MAX node phải bị từ chối trước khi caller sửa metadata. */
+    char overflow_sql[256];
+    snprintf(overflow_sql, sizeof(overflow_sql),
+             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<%d) "
+             "INSERT INTO resources(owner_id,parent_id,name,kind) "
+             "SELECT 1,1,'extra'||x,'DIR' FROM n",
+             TREE_MAX - 2);
+    assert(sqlite3_exec(db_handle(), overflow_sql, NULL, NULL, NULL) == SQLITE_OK);
     assert(tree_snapshot(1, tree) == TOO_LARGE);
     assert(tree->count == TREE_MAX);
 

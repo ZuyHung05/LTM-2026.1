@@ -3,7 +3,19 @@
 #include <sqlite3.h>
 #include <stddef.h>
 
-/* Ghi 1 dòng nhật ký vào bảng `audit_logs` (ID <= 0 hoặc detail == NULL thì lưu SQL NULL). */
+/**
+ * @brief Ghi một bản ghi kiểm toán vào bảng `audit_logs` trong SQLite.
+ *
+ * Các giá trị `user_id <= 0`, `resource_id <= 0` hoặc `detail == NULL` được bind là SQL NULL.
+ * Tuyệt đối không truyền mật khẩu, token, payload hay đường dẫn blob vào `detail`.
+ *
+ * @param[in] user_id      ID người thực hiện thao tác (<= 0 nếu chưa đăng nhập).
+ * @param[in] action       Tên thao tác hợp lệ (bắt buộc khác NULL).
+ * @param[in] resource_id  ID tài nguyên liên quan (<= 0 nếu không có).
+ * @param[in] result       Chuỗi mã kết quả (`"OK"`, `"FORBIDDEN"`, ...; khác NULL).
+ * @param[in] detail       Thông tin bổ sung ngắn gọn, an toàn (có thể NULL).
+ * @return RESULT_OK nếu chèn thành công; BAD_REQUEST nếu thiếu `action`/`result`; IO_ERROR nếu DB lỗi.
+ */
 Result audit_log(int64_t user_id, const char *action, int64_t resource_id, const char *result,
                  const char *detail) {
     if (action == NULL || result == NULL) {

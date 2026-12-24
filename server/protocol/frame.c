@@ -2,18 +2,31 @@
 #include <arpa/inet.h>
 #include <string.h>
 
-/* Đóng gói 5 byte header TLP: [1 byte type][4 byte len dạng big-endian]. */
+/**
+ * @brief Mã hóa 5 byte header TLP: 1 byte `type` + 4 byte `len` big-endian (`htonl`).
+ *
+ * @param[out] out   Mảng 5 byte nhận header wire (thuộc caller).
+ * @param[in]  type  Loại frame (`1..4`).
+ * @param[in]  len   Độ dài payload tính theo byte (không gồm 5 byte header).
+ */
 void frame_header(uint8_t out[5], uint8_t type, uint32_t len) {
     uint32_t net_len = htonl(len);
     out[0] = type;
     memcpy(out + 1, &net_len, 4);
 }
 
-/*
- * Xem trước frame đầu tiên trong buffer nhận (KHÔNG xóa dữ liệu khỏi buf).
- * - FRAME_INCOMPLETE: TCP chưa giao đủ 5 byte header hoặc chưa đủ payload.
- * - FRAME_INVALID   : type sai (ngoài 1..4) hoặc độ dài vượt ngưỡng cho phép.
- * - FRAME_READY     : đủ 1 frame -> ghi type/len/payload (trỏ buf + 5) vào `out`, tổng byte vào `consumed`.
+/**
+ * @brief Xem trước frame TLP đầu tiên trong bộ đệm nhận mà không làm thay đổi bộ đệm.
+ *
+ * Khi trả `FRAME_READY`, `out->payload` trỏ trực tiếp vào `buf + HEADER_SIZE` (mượn vùng nhớ
+ * đến khi caller dịch/ghi đè `buf`).
+ *
+ * @param[in]  buf       Bộ đệm chứa các byte đã nhận từ TCP stream.
+ * @param[in]  len       Số byte hợp lệ hiện có trong `buf`.
+ * @param[out] out       Struct nhận `type`, `len`, `payload` khi đủ 1 frame (thuộc caller).
+ * @param[out] consumed  Nhận tổng số byte của frame (`HEADER_SIZE + payload_len`) khi `FRAME_READY`,
+ *                       bằng 0 trong các trường hợp còn lại.
+ * @return FRAME_READY khi đủ frame; FRAME_INCOMPLETE khi chưa đủ byte; FRAME_INVALID khi header sai.
  */
 FrameParseResult frame_peek(const uint8_t *buf, size_t len, Frame *out, size_t *consumed) {
     *consumed = 0;

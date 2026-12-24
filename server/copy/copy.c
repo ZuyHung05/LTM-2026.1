@@ -24,7 +24,12 @@ struct CopyJob {
     char tmp_path[64];
 };
 
-/* Đổi digest 32 byte thành chuỗi SHA-256 hex. */
+/**
+ * @brief Đổi digest SHA-256 nhị phân 32 byte thành chuỗi 64 ký tự hex thường.
+ *
+ * @param[in]  raw  Mảng 32 byte digest từ OpenSSL.
+ * @param[out] hex  Mảng 65 byte nhận chuỗi hex kết thúc `'\0'` (thuộc caller).
+ */
 static void bytes_to_hex(const unsigned char raw[32], char hex[65]) {
     const char digits[] = "0123456789abcdef";
     for (int i = 0; i < 32; ++i) {
@@ -34,7 +39,13 @@ static void bytes_to_hex(const unsigned char raw[32], char hex[65]) {
     hex[64] = '\0';
 }
 
-/* Dọn file đang mở, blob chưa publish, khóa nguồn và tên đích. */
+/**
+ * @brief Dọn sạch toàn bộ tài nguyên của `c->copy_job` (file, SHA, temp, blob chưa publish, lock, đặt chỗ).
+ *
+ * An toàn khi gọi nếu `c == NULL` hoặc `c->copy_job == NULL`; đặt `c->copy_job = NULL` sau khi giải phóng.
+ *
+ * @param[in,out] c  Kết nối client sở hữu `copy_job`.
+ */
 void copy_cleanup(Client *c) {
     if (c == NULL || c->copy_job == NULL) return;
     struct CopyJob *job = c->copy_job;
@@ -58,7 +69,18 @@ void copy_cleanup(Client *c) {
     c->copy_job = NULL;
 }
 
-/* Kiểm quyền cả cây, khóa nguồn và đặt chỗ tên đích trước khi bắt đầu COPY. */
+/**
+ * @brief Kiểm tra quyền toàn cây, giữ khóa đọc nguồn, đặt chỗ đích và khởi tạo `CopyJob`.
+ *
+ * Cấm sao chép vào chính mình hoặc con cháu (`BAD_REQUEST`). Nếu bất kỳ bước nào lỗi sẽ
+ * giải phóng toàn bộ bộ nhớ/lock đã giữ và không gán `c->copy_job`.
+ *
+ * @param[in,out] c               Kết nối client yêu cầu COPY (được gán `c->copy_job` khi thành công).
+ * @param[in]     source_id       ID file hoặc thư mục nguồn.
+ * @param[in]     destination_id  ID thư mục cha đích.
+ * @return RESULT_OK khi khởi tạo xong; INVALID_STATE, BAD_REQUEST, NOT_FOUND, FORBIDDEN,
+ *         BUSY, CONFLICT, TOO_LARGE hoặc IO_ERROR.
+ */
 Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
     if (c->copy_job != NULL || c->transfer != NULL) return INVALID_STATE;
     Resource src, dst;
@@ -115,7 +137,15 @@ Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
     return RESULT_OK;
 }
 
-/* Bắt đầu xử lý file kế tiếp; caller giữ job khi hàm trả lỗi để cleanup. */
+/**
+ * @brief Mở blob nguồn, tạo tệp tạm mới và khởi tạo ngữ cảnh SHA-256 cho tệp hiện tại trong job.
+ *
+ * Khi trả lỗi, caller vẫn giữ `job` để gọi `copy_cleanup()` dọn sạch tài nguyên đã mở.
+ *
+ * @param[in,out] job   Trạng thái `CopyJob` đang chạy.
+ * @param[in]     item  Metadata tệp nguồn cần sao chép.
+ * @return RESULT_OK nếu mở xong; NOT_FOUND hoặc IO_ERROR nếu lỗi đĩa/OpenSSL.
+ */
 static Result open_file(struct CopyJob *job, const Resource *item) {
     Result r = storage_open_blob(item->storage_key, &job->src_file);
     if (r != RESULT_OK) return r;
@@ -128,7 +158,13 @@ static Result open_file(struct CopyJob *job, const Resource *item) {
     return RESULT_OK;
 }
 
-/* Hoàn tất một file: kiểm byte/hash rồi đổi temp thành blob có key riêng. */
+/**
+ * @brief Hoàn tất một tệp vừa sao chép: đối chiếu tổng byte + SHA-256 rồi commit temp thành blob riêng.
+ *
+ * @param[in,out] job   Trạng thái `CopyJob` hiện tại (tăng `job->index` khi xong).
+ * @param[in]     item  Metadata tệp nguồn để so sánh kích thước và SHA-256.
+ * @return RESULT_OK khi hoàn tất; INTEGRITY_ERROR nếu lệch byte/hash; IO_ERROR nếu lỗi đóng/rename file.
+ */
 static Result finish_file(struct CopyJob *job, const Resource *item) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int length = 0;
@@ -154,7 +190,13 @@ static Result finish_file(struct CopyJob *job, const Resource *item) {
     return RESULT_OK;
 }
 
-/* Sau khi mọi blob hoàn tất, tạo metadata cha trước con trong một transaction ngắn. */
+/**
+ * @brief Xuất bản toàn bộ metadata cây đã sao chép (cha trước con, `PRIVATE`, owner là người copy) trong 1 transaction.
+ *
+ * @param[in,out] c           Kết nối client sở hữu `copy_job` (đánh dấu `job->committed = 1` khi COMMIT xong).
+ * @param[out]    created_id  Nhận ID nút gốc mới tạo trong đích (thuộc caller).
+ * @return RESULT_OK khi COMMIT thành công; CONFLICT hoặc IO_ERROR (đã ROLLBACK) khi lỗi SQLite.
+ */
 static Result publish_tree(Client *c, int64_t *created_id) {
     struct CopyJob *job = c->copy_job;
     sqlite3 *db = db_handle();
@@ -203,7 +245,14 @@ static Result publish_tree(Client *c, int64_t *created_id) {
     return RESULT_OK;
 }
 
-/* Mỗi lượt chạy tối đa một khúc 64 KiB; chỉ báo DONE sau khi publish cả cây. */
+/**
+ * @brief Tiến thêm tối đa 1 bước sao chép (1 khúc 64 KiB, 1 thư mục hoặc publish cuối) mỗi lượt `select()`.
+ *
+ * @param[in,out] c           Kết nối client đang có `copy_job`.
+ * @param[out]    done        Nhận 1 khi cả cây đã publish xong, ngược lại 0 (thuộc caller).
+ * @param[out]    created_id  Nhận ID nút gốc mới tạo khi `*done == 1`, ngược lại 0 (thuộc caller).
+ * @return RESULT_OK nếu bước hiện tại thành công; INVALID_STATE, INTEGRITY_ERROR, CONFLICT hoặc IO_ERROR.
+ */
 Result copy_step(Client *c, int *done, int64_t *created_id) {
     struct CopyJob *job = c->copy_job;
     if (job == NULL) return INVALID_STATE;

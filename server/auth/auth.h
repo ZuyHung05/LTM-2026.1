@@ -14,4 +14,17 @@ Result auth_login(const char *username, const char *password, Profile *out);
 Result auth_profile(int64_t user_id, Profile *out);
 /* Sửa tên hiển thị và trả profile mới; input mượn, không đổi username. */
 Result auth_update_profile(int64_t user_id, const char *display_name, Profile *out);
+
+/**
+ * @brief Đổi mật khẩu của người dùng sau khi xác minh mật khẩu cũ.
+ *
+ * Sinh salt ngẫu nhiên mới và băm lại bằng PBKDF2-HMAC-SHA256 trước khi cập nhật SQLite.
+ *
+ * @param[in] user_id       ID người dùng đã đăng nhập.
+ * @param[in] old_password  Mật khẩu hiện tại do người dùng cung cấp.
+ * @param[in] new_password  Mật khẩu mới cần lưu.
+ * @return RESULT_OK khi đổi thành công; FORBIDDEN nếu mật khẩu cũ sai;
+ *         NOT_FOUND nếu user không tồn tại; INTERNAL_ERROR nếu băm lỗi; IO_ERROR nếu SQLite lỗi.
+ */
+Result auth_change_password(int64_t user_id, const char *old_password, const char *new_password);
 #endif

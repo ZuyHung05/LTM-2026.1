@@ -7,7 +7,7 @@ endif
 LDLIBS += $(shell pkg-config --libs libcjson sqlite3 openssl)
 LDLIBS += -lm
 TRANSFER_SOURCE ?= compat/hoang_transfer_stub.c
-SOURCES = main.c io/io_multiplexing.c net/client.c net/stream.c protocol/frame.c protocol/command.c database/db.c auth/auth.c auth/hash.c resources/resource.c resources/tree.c resources/search.c resources/storage.c resources/locks.c permissions/acl.c copy/copy.c utils/audit.c $(TRANSFER_SOURCE)
+SOURCES = main.c io/io_multiplexing.c net/client.c net/stream.c protocol/frame.c protocol/json_args.c protocol/command.c database/db.c auth/auth.c auth/auth_handlers.c auth/hash.c resources/resource.c resources/resource_handlers.c resources/tree.c resources/search.c resources/search_handlers.c resources/storage.c resources/locks.c permissions/acl.c copy/copy.c utils/audit.c $(TRANSFER_SOURCE)
 all: file_server
 file_server: $(SOURCES) $(wildcard */*.h)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) -o $@ $(LDLIBS)
@@ -23,7 +23,7 @@ test_tree: ../tests/test_tree.c resources/tree.c resources/resource.c resources/
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
 test_storage: ../tests/test_storage.c resources/storage.c database/db.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
-test_day4: ../tests/test_day4.c copy/copy.c database/db.c io/io_multiplexing.c net/client.c net/stream.c protocol/frame.c protocol/command.c permissions/acl.c resources/resource.c resources/tree.c resources/search.c resources/locks.c resources/storage.c auth/auth.c auth/hash.c utils/audit.c compat/hoang_transfer_stub.c
+test_day4: ../tests/test_day4.c copy/copy.c database/db.c io/io_multiplexing.c net/client.c net/stream.c protocol/frame.c protocol/json_args.c protocol/command.c permissions/acl.c resources/resource.c resources/resource_handlers.c resources/tree.c resources/search.c resources/search_handlers.c resources/locks.c resources/storage.c auth/auth.c auth/auth_handlers.c auth/hash.c utils/audit.c compat/hoang_transfer_stub.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@ $(LDLIBS)
 test: file_server test_frame test_stream test_day3 test_auth_errors test_tree test_storage test_day4
 	./test_frame

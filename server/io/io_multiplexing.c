@@ -14,12 +14,22 @@
 
 static volatile sig_atomic_t stopped = 0;
 
+/**
+ * @brief Bộ xử lý tín hiệu SIGINT/SIGTERM đặt cờ dừng vòng lặp sự kiện an toàn.
+ *
+ * @param[in] sig  Số hiệu tín hiệu hệ điều hành gửi tới.
+ */
 static void handle_stop(int sig) {
     (void)sig;
     stopped = 1;
 }
 
-/* Bật chế độ non-blocking cho socket `fd`. */
+/**
+ * @brief Bật cờ `O_NONBLOCK` trên socket `fd` bằng `fcntl()`.
+ *
+ * @param[in] fd  Socket descriptor hợp lệ cần chuyển sang chế độ non-blocking.
+ * @return 0 nếu thành công; -1 nếu `fcntl(F_GETFL/F_SETFL)` thất bại.
+ */
 int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
@@ -28,7 +38,15 @@ int set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-/* Tách và xử lý lần lượt các frame đã nhận đủ trong c->recv_buf (tối đa 16 frame/lượt). */
+/**
+ * @brief Tách và điều phối các frame TLP đã nhận đủ trong `c->recv_buf` (tối đa 16 frame/lượt).
+ *
+ * Dừng khi còn `copy_job` chưa xong hoặc `send_buf` không đủ chỗ cho một RESPONSE tối đa
+ * (backpressure). Gọi `command_dispatch()` trước `memmove()` vì `f.payload` mượn `c->recv_buf`.
+ *
+ * @param[in,out] c  Kết nối client cần xử lý buffer nhận.
+ * @return 0 nếu xử lý an toàn và giữ kết nối; -1 nếu gặp frame sai định dạng hoặc lỗi phải đóng.
+ */
 static int dispatch_buffer(Client *c) {
     for (int i = 0; i < 16 && stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX; ++i) {
         if (c->copy_job != NULL) {
@@ -56,7 +74,16 @@ static int dispatch_buffer(Client *c) {
     return 0;
 }
 
-/* Vòng lặp select() kinh điển phục vụ đồng thời tối đa 30 client trong 1 thread. */
+/**
+ * @brief Chạy vòng lặp `select()` phục vụ đồng thời tối đa `MAX_CLIENTS` kết nối non-blocking.
+ *
+ * Mỗi lượt xử lý 1 khúc 64 KiB cho các `copy_job`, dispatch frame có sẵn trong RAM,
+ * dựng `readfds`/`writefds` (dùng timeout 0 nếu còn việc nội bộ, ngược lại 200ms để kiểm signal),
+ * chấp nhận kết nối mới và thực hiện `stream_flush()`/`recv()`. Thoát ra sẽ đóng sạch toàn bộ client.
+ *
+ * @param[in] listener  Socket lắng nghe TCP non-blocking đã `bind()` và `listen()`.
+ * @return 0 khi dừng gọn bởi SIGINT/SIGTERM; -1 nếu `select()` gặp lỗi khác `EINTR`.
+ */
 int run_server_loop(int listener) {
     signal(SIGINT, handle_stop);
     signal(SIGTERM, handle_stop);
