@@ -32,12 +32,9 @@ Result storage_new_key(char out[65]) {
     if (RAND_bytes(raw, sizeof(raw)) != 1) {
         return IO_ERROR;
     }
-    const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 32; ++i) {
-        out[2 * i] = hex[raw[i] >> 4];
-        out[2 * i + 1] = hex[raw[i] & 0x0F];
+        snprintf(out + 2 * i, 3, "%02x", raw[i]);
     }
-    out[64] = '\0';
     return RESULT_OK;
 }
 

@@ -29,4 +29,8 @@ int json_id(const cJSON *item, int64_t *out);
  */
 int optional_id(const cJSON *args, const char *key, int64_t fallback, int64_t *out);
 
+int page_args(const cJSON *args, int default_limit, int max_limit, int *limit,
+              int64_t *after_id);
+void add_next_cursor(cJSON *data, int64_t next);
+
 #endif

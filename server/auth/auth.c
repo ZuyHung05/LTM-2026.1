@@ -108,6 +108,24 @@ Result auth_register(const char *username, const char *password, Profile *out) {
     return RESULT_OK;
 }
 
+static Result check_password(int64_t user_id, const char *password) {
+    sqlite3_stmt *stmt =
+        db_prepare("SELECT salt, password_hash, iterations FROM users WHERE id = ?");
+    if (stmt == NULL) return IO_ERROR;
+    sqlite3_bind_int64(stmt, 1, user_id);
+
+    int step = sqlite3_step(stmt);
+    if (step != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return (step == SQLITE_DONE) ? NOT_FOUND : IO_ERROR;
+    }
+    int match = password_verify(password, strlen(password), sqlite3_column_blob(stmt, 0),
+                                sqlite3_column_blob(stmt, 1), sqlite3_column_int(stmt, 2));
+    sqlite3_finalize(stmt);
+    if (match < 0) return IO_ERROR;
+    return match ? RESULT_OK : UNAUTHENTICATED;
+}
+
 /**
  * @brief Xác thực thông tin đăng nhập theo `username`/`password` và đọc hồ sơ kèm `root_id`.
  *
@@ -117,29 +135,17 @@ Result auth_register(const char *username, const char *password, Profile *out) {
  * @return RESULT_OK khi hợp lệ; UNAUTHENTICATED nếu sai tài khoản/mật khẩu; IO_ERROR nếu DB/hash lỗi.
  */
 Result auth_login(const char *username, const char *password, Profile *out) {
-    const char *sql = "SELECT id, salt, password_hash, iterations FROM users WHERE username = ?";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return IO_ERROR;
-    }
+    sqlite3_stmt *stmt = db_prepare("SELECT id FROM users WHERE username = ?");
+    if (stmt == NULL) return IO_ERROR;
     sqlite3_bind_text(stmt, 1, username, -1, SQLITE_TRANSIENT);
-
     int step = sqlite3_step(stmt);
-    if (step != SQLITE_ROW) {
-        sqlite3_finalize(stmt);
-        return (step == SQLITE_DONE) ? UNAUTHENTICATED : IO_ERROR;
-    }
-
-    int64_t user_id = sqlite3_column_int64(stmt, 0);
-    const void *salt = sqlite3_column_blob(stmt, 1);
-    const void *hash = sqlite3_column_blob(stmt, 2);
-    int iter = sqlite3_column_int(stmt, 3);
-    int match = password_verify(password, strlen(password), salt, hash, iter);
+    int64_t user_id = (step == SQLITE_ROW) ? sqlite3_column_int64(stmt, 0) : 0;
     sqlite3_finalize(stmt);
+    if (step == SQLITE_DONE) return UNAUTHENTICATED;
+    if (step != SQLITE_ROW) return IO_ERROR;
 
-    if (match != 1) {
-        return (match == 0) ? UNAUTHENTICATED : IO_ERROR;
-    }
+    Result r = check_password(user_id, password);
+    if (r != RESULT_OK) return r;
     return auth_profile(user_id, out);
 }
 
@@ -178,37 +184,10 @@ Result auth_update_profile(int64_t user_id, const char *display_name, Profile *o
  *         NOT_FOUND nếu không tìm thấy user; INTERNAL_ERROR khi băm lỗi; IO_ERROR khi SQLite lỗi.
  */
 Result auth_change_password(int64_t user_id, const char *old_password, const char *new_password) {
-    /* 1. Đọc salt/hash/iterations hiện tại của user từ SQLite. */
-    const char *sql_get = "SELECT salt, password_hash, iterations FROM users WHERE id = ?";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql_get, -1, &stmt, NULL) != SQLITE_OK) {
-        return IO_ERROR;
-    }
-    sqlite3_bind_int64(stmt, 1, user_id);
-
-    int step = sqlite3_step(stmt);
-    if (step != SQLITE_ROW) {
-        sqlite3_finalize(stmt);
-        return (step == SQLITE_DONE) ? NOT_FOUND : IO_ERROR;
-    }
-
-    const void *salt = sqlite3_column_blob(stmt, 0);
-    const void *hash = sqlite3_column_blob(stmt, 1);
-    int salt_len = sqlite3_column_bytes(stmt, 0);
-    int hash_len = sqlite3_column_bytes(stmt, 1);
-    int iter = sqlite3_column_int(stmt, 2);
-    int match = -1;
-    if (salt != NULL && hash != NULL && salt_len == SALT_LEN && hash_len == HASH_LEN) {
-        match = password_verify(old_password, strlen(old_password), salt, hash, iter);
-    }
-    sqlite3_finalize(stmt);
-
-    if (match == 0) {
-        return FORBIDDEN;
-    }
-    if (match != 1) {
-        return IO_ERROR;
-    }
+    /* 1. Đối chiếu mật khẩu cũ. */
+    Result r = check_password(user_id, old_password);
+    if (r == UNAUTHENTICATED) return FORBIDDEN;
+    if (r != RESULT_OK) return r;
 
     /* 2. Sinh salt mới và băm mật khẩu mới bằng PBKDF2-HMAC-SHA256. */
     uint8_t new_salt[SALT_LEN];
@@ -220,15 +199,11 @@ Result auth_change_password(int64_t user_id, const char *old_password, const cha
     /* 3. Cập nhật salt/hash/iterations mới vào bảng users. */
     const char *sql_upd =
         "UPDATE users SET salt = ?, password_hash = ?, iterations = ? WHERE id = ?";
-    if (sqlite3_prepare_v2(db_handle(), sql_upd, -1, &stmt, NULL) != SQLITE_OK) {
-        return IO_ERROR;
-    }
+    sqlite3_stmt *stmt = db_prepare(sql_upd);
+    if (stmt == NULL) return IO_ERROR;
     sqlite3_bind_blob(stmt, 1, new_salt, SALT_LEN, SQLITE_TRANSIENT);
     sqlite3_bind_blob(stmt, 2, new_hash, HASH_LEN, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 3, HASH_ITERATIONS);
     sqlite3_bind_int64(stmt, 4, user_id);
-
-    step = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    return (step == SQLITE_DONE) ? RESULT_OK : IO_ERROR;
+    return db_finish_write(stmt);
 }

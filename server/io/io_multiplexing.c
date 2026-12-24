@@ -6,7 +6,10 @@
 #include "../transfer/transfer.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -74,6 +77,49 @@ static int dispatch_buffer(Client *c) {
     return 0;
 }
 
+static int run_copy(Client *c) {
+    int done = 0;
+    int64_t created_id = 0;
+    Result r = copy_step(c, &done, &created_id);
+    if (r == RESULT_OK && !done) return 0;
+    copy_cleanup(c);
+    return command_copy_finished(c, r, created_id);
+}
+
+/* Còn việc làm được ngay mà không cần chờ socket? */
+static int has_pending_work(Client *c) {
+    Frame f;
+    size_t n;
+    if (c->copy_job != NULL) return 1;
+    return stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX &&
+           frame_peek(c->recv_buf, c->recv_len, &f, &n) == FRAME_READY;
+}
+
+static void accept_client(int listener) {
+    int fd = accept(listener, NULL, NULL);
+    if (fd < 0) return;
+    int on = 1; /* Gửi ngay frame nhỏ, không chờ gom (Nagle); nếu không mỗi file nhỏ trễ ~40 ms. */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    if (set_nonblocking(fd) < 0 || client_add(fd) < 0) close(fd);
+}
+
+static int receive_data(Client *c) {
+    ssize_t n = recv(c->fd, c->recv_buf + c->recv_len, BUFFER_CAP - c->recv_len, 0);
+    if (n > 0) {
+        c->recv_len += (size_t)n;
+        return 0;
+    }
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return -1; /* n == 0: client đóng kết nối; còn lại: lỗi thật. */
+}
+
+static int send_data(Client *c) {
+    if (stream_flush(c) < 0) return -1;
+    if (transfer_wants_writable(c) && stream_capacity(c) >= HEADER_SIZE + DATA_MAX)
+        return transfer_on_writable(c);
+    return 0;
+}
+
 /**
  * @brief Chạy vòng lặp `select()` phục vụ đồng thời tối đa `MAX_CLIENTS` kết nối non-blocking.
  *
@@ -89,7 +135,6 @@ int run_server_loop(int listener) {
     signal(SIGTERM, handle_stop);
     signal(SIGPIPE, SIG_IGN);
     stopped = 0;
-    int status = 0;
 
     while (!stopped) {
         fd_set reads, writes;
@@ -97,109 +142,42 @@ int run_server_loop(int listener) {
         FD_ZERO(&writes);
         FD_SET(listener, &reads);
         int maxfd = listener;
-        int has_work = 0; /* = 1 nếu còn copy_job hoặc frame nằm sẵn trong RAM -> không ngủ. */
+        int has_work = 0;
 
-        /* 1. Xử lý tiếp copy_job + buffer đã có trong RAM và dựng tập reads/writes. */
+        /* 1. Làm việc đang có trong RAM, rồi đăng ký socket cần theo dõi. */
         for (int i = 0; i < MAX_CLIENTS; ++i) {
             Client *c = &clients[i];
-            if (c->fd < 0) {
-                continue;
-            }
-
-            /* Nếu client đang COPY file -> copy tiếp 1 khúc 64 KiB. */
-            if (c->copy_job != NULL) {
-                int done = 0;
-                int64_t created_id = 0;
-                Result r = copy_step(c, &done, &created_id);
-                if (r != RESULT_OK || done) {
-                    copy_cleanup(c);
-                    if (command_copy_finished(c, r, created_id) < 0) {
-                        client_remove(i);
-                        continue;
-                    }
-                } else {
-                    has_work = 1;
-                }
-            }
-
-            /* Xử lý các frame đã nằm sẵn trong recv_buf. */
-            if (dispatch_buffer(c) < 0) {
+            if (c->fd < 0) continue;
+            if ((c->copy_job != NULL && run_copy(c) < 0) || dispatch_buffer(c) < 0) {
                 client_remove(i);
                 continue;
             }
-
-            /* Chỉ đọc thêm nếu send_buf còn chỗ chứa phản hồi và recv_buf chưa đầy. */
-            if (stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX) {
-                Frame tmp;
-                size_t n;
-                if (frame_peek(c->recv_buf, c->recv_len, &tmp, &n) == FRAME_READY) {
-                    has_work = 1;
-                }
-                if (c->recv_len < BUFFER_CAP) {
-                    FD_SET(c->fd, &reads);
-                }
-            }
-            if (c->send_len > c->send_offset || transfer_wants_writable(c)) {
-                FD_SET(c->fd, &writes);
-            }
-            if (c->fd > maxfd) {
-                maxfd = c->fd;
-            }
+            if (has_pending_work(c)) has_work = 1;
+            if (c->recv_len < BUFFER_CAP && stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX)
+                FD_SET(c->fd, &reads);
+            if (c->send_len > 0 || transfer_wants_writable(c)) FD_SET(c->fd, &writes);
+            if (c->fd > maxfd) maxfd = c->fd;
         }
 
-        /* 2. Chờ sự kiện I/O bằng select(). */
+        /* 2. Chờ sự kiện: còn việc thì không ngủ, hết việc thì ngủ tối đa 200 ms. */
         struct timeval tv = {0, has_work ? 0 : 200000};
-        int ready = select(maxfd + 1, &reads, &writes, NULL, &tv);
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            status = -1;
+        if (select(maxfd + 1, &reads, &writes, NULL, &tv) < 0) {
+            if (errno == EINTR) continue;
+            perror("select");
             break;
         }
 
-        /* 3. Chấp nhận kết nối TCP mới khi listener sẵn sàng. */
-        if (FD_ISSET(listener, &reads)) {
-            int fd = accept(listener, NULL, NULL);
-            if (fd >= 0) {
-                if (fd >= FD_SETSIZE || set_nonblocking(fd) < 0 || client_add(fd) < 0) {
-                    close(fd);
-                }
-            }
-        }
-
-        /* 4. Gửi send_buf (writable) và nhận dữ liệu vào recv_buf (readable). */
+        /* 3. Phục vụ client cũ trước, nhận client mới sau. */
         for (int i = 0; i < MAX_CLIENTS; ++i) {
             Client *c = &clients[i];
-            if (c->fd < 0) {
-                continue;
-            }
-
-            if (FD_ISSET(c->fd, &writes)) {
-                if (stream_flush(c) < 0) {
-                    client_remove(i);
-                    continue;
-                }
-                if (transfer_wants_writable(c) &&
-                    stream_capacity(c) >= HEADER_SIZE + DATA_MAX)
-                    transfer_on_writable(c);
-            }
-
-            if (FD_ISSET(c->fd, &reads)) {
-                size_t cap = BUFFER_CAP - c->recv_len;
-                ssize_t n = recv(c->fd, c->recv_buf + c->recv_len, cap, 0);
-                if (n > 0) {
-                    c->recv_len += (size_t)n;
-                } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
-                    client_remove(i);
-                }
-            }
+            if (c->fd < 0) continue;
+            if ((FD_ISSET(c->fd, &writes) && send_data(c) < 0) ||
+                (FD_ISSET(c->fd, &reads) && receive_data(c) < 0))
+                client_remove(i);
         }
+        if (FD_ISSET(listener, &reads)) accept_client(listener);
     }
 
-    /* 5. Đóng sạch mọi client trước khi thoát. */
-    for (int i = 0; i < MAX_CLIENTS; ++i) {
-        client_remove(i);
-    }
-    return status;
+    for (int i = 0; i < MAX_CLIENTS; ++i) client_remove(i);
+    return stopped ? 0 : -1;
 }

@@ -115,3 +115,20 @@ void db_close(void) {
         conn = NULL;
     }
 }
+
+sqlite3_stmt *db_prepare(const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "SQLite prepare error: %s\n", sqlite3_errmsg(conn));
+        return NULL;
+    }
+    return stmt;
+}
+
+Result db_finish_write(sqlite3_stmt *stmt) {
+    int step = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (step == SQLITE_DONE) return RESULT_OK;
+    if (step == SQLITE_CONSTRAINT) return CONFLICT;
+    return IO_ERROR;
+}

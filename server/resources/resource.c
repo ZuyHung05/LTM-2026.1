@@ -166,24 +166,14 @@ Result resource_mkdir(int64_t owner_id, int64_t parent_id, const char *name, int
 
     const char *sql = "INSERT INTO resources(owner_id, parent_id, name, kind, visibility) "
                       "VALUES(?, ?, ?, 'DIR', 'PRIVATE')";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), sql, -1, &stmt, NULL) != SQLITE_OK) {
-        return IO_ERROR;
-    }
+    sqlite3_stmt *stmt = db_prepare(sql);
+    if (stmt == NULL) return IO_ERROR;
     sqlite3_bind_int64(stmt, 1, owner_id);
     sqlite3_bind_int64(stmt, 2, parent_id);
     sqlite3_bind_text(stmt, 3, name, -1, SQLITE_TRANSIENT);
 
-    int step = sqlite3_step(stmt);
-    if (step == SQLITE_DONE) {
-        *id = sqlite3_last_insert_rowid(db_handle());
-        r = RESULT_OK;
-    } else if (step == SQLITE_CONSTRAINT) {
-        r = CONFLICT; /* Trùng tên trong cùng thư mục cha. */
-    } else {
-        r = IO_ERROR;
-    }
-    sqlite3_finalize(stmt);
+    r = db_finish_write(stmt);
+    if (r == RESULT_OK) *id = sqlite3_last_insert_rowid(db_handle());
     return r;
 }
 
@@ -203,18 +193,11 @@ Result resource_rename(int64_t id, const char *name) {
     if (r != RESULT_OK) return r;
     if (cur.parent_id == 0) return FORBIDDEN; /* Cấm đổi tên root. */
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "UPDATE resources SET name = ? WHERE id = ?", -1, &stmt,
-                           NULL) != SQLITE_OK) {
-        return IO_ERROR;
-    }
+    sqlite3_stmt *stmt = db_prepare("UPDATE resources SET name = ? WHERE id = ?");
+    if (stmt == NULL) return IO_ERROR;
     sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, id);
-
-    int step = sqlite3_step(stmt);
-    r = (step == SQLITE_DONE) ? RESULT_OK : (step == SQLITE_CONSTRAINT) ? CONFLICT : IO_ERROR;
-    sqlite3_finalize(stmt);
-    return r;
+    return db_finish_write(stmt);
 }
 
 /**
@@ -346,18 +329,11 @@ Result resource_move(int64_t id, int64_t destination_id) {
         return RESULT_OK;
     }
 
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_handle(), "UPDATE resources SET parent_id = ? WHERE id = ?", -1,
-                           &stmt, NULL) != SQLITE_OK) {
-        return IO_ERROR;
-    }
+    sqlite3_stmt *stmt = db_prepare("UPDATE resources SET parent_id = ? WHERE id = ?");
+    if (stmt == NULL) return IO_ERROR;
     sqlite3_bind_int64(stmt, 1, destination_id);
     sqlite3_bind_int64(stmt, 2, id);
-
-    int step = sqlite3_step(stmt);
-    r = (step == SQLITE_DONE) ? RESULT_OK : (step == SQLITE_CONSTRAINT) ? CONFLICT : IO_ERROR;
-    sqlite3_finalize(stmt);
-    return r;
+    return db_finish_write(stmt);
 }
 
 /**
@@ -451,7 +427,8 @@ Result resource_delete_tree(const TreeSnapshot *tree) {
         const Resource *item = &tree->entries[i].resource;
         if (item->kind != RESOURCE_FILE || item->storage_key[0] == '\0') continue;
         Result removed = storage_remove_blob(item->storage_key);
-        if (removed != RESULT_OK && removed != NOT_FOUND) r = IO_ERROR;
+        if (removed != RESULT_OK && removed != NOT_FOUND)
+            fprintf(stderr, "[storage] khong xoa duoc blob cua resource %lld\n", (long long)item->id);
     }
     return r;
 }

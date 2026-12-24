@@ -2,9 +2,7 @@
 #include "../database/db.h"
 #include "../resources/resource.h"
 #include <sqlite3.h>
-
-// TODO(Hoang): temporary stub
-/* ACL tối thiểu đang chạy thật; Hoàng thay phần quản lý quyền và kiểm lại cùng contract acl_can. */
+#include <string.h>
 
 /**
  * @brief Quy đổi một hành động nghiệp vụ sang bitmask quyền yêu cầu (`PERM_R`/`PERM_W`/`PERM_X`).
@@ -135,4 +133,60 @@ Result acl_can(int64_t user_id, int64_t resource_id, Action action) {
         cur = parent.parent_id;
     }
     return FORBIDDEN;
+}
+
+/**
+ * @brief Đổi chế độ chia sẻ của một tài nguyên. Chuyển sang PRIVATE thì xóa luôn ACL cũ.
+ *
+ * @param[in] resource_id  ID tài nguyên.
+ * @param[in] visibility   Chuỗi "PRIVATE", "SHARED" hoặc "PUBLIC" đã được handler kiểm tra.
+ * @return RESULT_OK hoặc IO_ERROR.
+ */
+Result acl_set_visibility(int64_t resource_id, const char *visibility) {
+    sqlite3_stmt *stmt = db_prepare("UPDATE resources SET visibility = ? WHERE id = ?");
+    if (stmt == NULL) return IO_ERROR;
+    sqlite3_bind_text(stmt, 1, visibility, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, resource_id);
+    Result r = db_finish_write(stmt);
+    if (r != RESULT_OK || strcmp(visibility, "PRIVATE") != 0) return r;
+
+    stmt = db_prepare("DELETE FROM acl WHERE resource_id = ?");
+    if (stmt == NULL) return IO_ERROR;
+    sqlite3_bind_int64(stmt, 1, resource_id);
+    return db_finish_write(stmt);
+}
+
+/**
+ * @brief Cấp (hoặc ghi đè) quyền r/w/x cho một user và chuyển tài nguyên sang SHARED.
+ *
+ * @param[in] resource_id  ID tài nguyên.
+ * @param[in] user_id      ID người được cấp quyền.
+ * @param[in] permissions  Bitmask 1..7 (r=4, w=2, x=1).
+ * @return RESULT_OK hoặc IO_ERROR.
+ */
+Result acl_grant(int64_t resource_id, int64_t user_id, int permissions) {
+    sqlite3_stmt *stmt =
+        db_prepare("INSERT OR REPLACE INTO acl(resource_id, user_id, permissions) VALUES(?, ?, ?)");
+    if (stmt == NULL) return IO_ERROR;
+    sqlite3_bind_int64(stmt, 1, resource_id);
+    sqlite3_bind_int64(stmt, 2, user_id);
+    sqlite3_bind_int(stmt, 3, permissions);
+    Result r = db_finish_write(stmt);
+    if (r != RESULT_OK) return r;
+    return acl_set_visibility(resource_id, "SHARED");
+}
+
+/**
+ * @brief Thu hồi toàn bộ quyền của một user trên một tài nguyên.
+ *
+ * @param[in] resource_id  ID tài nguyên.
+ * @param[in] user_id      ID người bị thu hồi quyền.
+ * @return RESULT_OK (kể cả khi user chưa từng được cấp) hoặc IO_ERROR.
+ */
+Result acl_revoke(int64_t resource_id, int64_t user_id) {
+    sqlite3_stmt *stmt = db_prepare("DELETE FROM acl WHERE resource_id = ? AND user_id = ?");
+    if (stmt == NULL) return IO_ERROR;
+    sqlite3_bind_int64(stmt, 1, resource_id);
+    sqlite3_bind_int64(stmt, 2, user_id);
+    return db_finish_write(stmt);
 }

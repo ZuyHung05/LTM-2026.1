@@ -87,4 +87,7 @@ Result handle_move(Client *c, const cJSON *args, cJSON **data);
  */
 Result handle_copy(Client *c, const cJSON *args, cJSON **data);
 
+const char *visibility_name(Visibility v);
+cJSON *resource_json(const Resource *item, int permissions);
+
 #endif

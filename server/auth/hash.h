@@ -4,7 +4,7 @@
 #include <stdint.h>
 #define SALT_LEN 16
 #define HASH_LEN 32
-#define HASH_ITERATIONS 600000
+#define HASH_ITERATIONS 100000
 /* Tạo salt và PBKDF2 hash từ password mượn; trả 0/-1. */
 int password_create(const char *password, size_t length, uint8_t salt[SALT_LEN],
                     uint8_t hash[HASH_LEN]);

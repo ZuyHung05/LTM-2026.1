@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>File Server</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <form id="login-form">
+    <h1>File Server</h1>
+    <input id="username" placeholder="Tên đăng nhập" required>
+    <input id="password" type="password" placeholder="Mật khẩu (8 ký tự trở lên)" required>
+    <button>Đăng nhập</button>
+    <button type="button" id="register">Đăng ký</button>
+  </form>
+
+  <main id="app" hidden>
+    <header>
+      <h1>File Server</h1>
+      <span id="profile"></span>
+      <button id="edit-profile">Đổi tên hiển thị</button>
+      <button id="logout">Đăng xuất</button>
+    </header>
+    <nav>
+      <button data-view="mine">My Files</button>
+      <button data-view="shared">Shared with Me</button>
+      <button data-view="public">Public Files</button>
+      <form id="search-form"><input id="query" placeholder="Tìm theo tên"><button>Tìm</button></form>
+    </nav>
+    <div id="path"></div>
+    <div id="folder-actions">
+      <button id="new-folder">Tạo thư mục</button>
+      <label class="button">Tải file lên<input id="files" type="file" multiple hidden></label>
+      <button id="upload-folder">Tải thư mục lên</button>
+      <button id="paste" hidden>Dán vào đây</button>
+    </div>
+    <table>
+      <thead><tr><th>Tên</th><th>Chủ sở hữu</th><th>Vị trí</th><th>Kích thước</th>
+        <th>Chia sẻ</th><th>Quyền</th><th>Thao tác</th></tr></thead>
+      <tbody id="items"></tbody>
+    </table>
+    <button id="more" hidden>Xem thêm</button>
+    <h2>Tiến độ truyền file</h2>
+    <ul id="transfers"></ul>
+  </main>
+
+  <dialog id="share">
+    <h2 id="share-name"></h2>
+    <label>Chế độ
+      <select id="visibility">
+        <option value="PRIVATE">Private: chỉ mình tôi</option>
+        <option value="SHARED">Shared: người được cấp quyền</option>
+        <option value="PUBLIC">Public: mọi người đọc được</option>
+      </select>
+    </label>
+    <button id="save-visibility">Lưu chế độ</button>
+    <ul id="acl"></ul>
+    <input id="grant-user" placeholder="Tên người dùng">
+    <label><input type="checkbox" id="perm-r" checked>r</label>
+    <label><input type="checkbox" id="perm-w">w</label>
+    <label><input type="checkbox" id="perm-x" checked>x</label>
+    <button id="grant">Cấp quyền</button>
+    <p><label><input type="checkbox" id="recursive" checked>Áp dụng cho cả thư mục con và file bên trong</label></p>
+    <button id="close-share">Đóng</button>
+  </dialog>
+  <p id="message" role="status"></p>
+  <script src="app.js"></script>
+</body>
+</html>

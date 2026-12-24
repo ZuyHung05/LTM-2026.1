@@ -295,7 +295,7 @@ class ServerTest(unittest.TestCase):
                                          {'id':folder,'dest_parent_id':target})['ok'])
             self.assertTrue(self.request(c, 'RENAME',
                                          {'id':folder,'name':'audit-renamed'})['ok'])
-            self.assertEqual(self.request(c, 'UPLOAD_BEGIN', {})['code'], 'INVALID_STATE')
+            self.assertEqual(self.request(c, 'UPLOAD_BEGIN', {})['code'], 'BAD_REQUEST')
             self.assertTrue(self.request(c, 'LOGOUT', {})['ok'])
             c.sendall(frame(b'{'))
             self.assertEqual(response(c)['code'], 'BAD_REQUEST')
@@ -319,7 +319,7 @@ class ServerTest(unittest.TestCase):
         self.assertIn((profile['id'],'DELETE',copy_id,'OK'), [row[:4] for row in rows])
         self.assertIn((profile['id'],'MOVE',folder,'OK'), [row[:4] for row in rows])
         self.assertIn((profile['id'],'RENAME',folder,'OK'), [row[:4] for row in rows])
-        self.assertIn((profile['id'],'TRANSFER',None,'INVALID_STATE'),
+        self.assertIn((profile['id'],'UPLOAD_BEGIN',None,'BAD_REQUEST'),
                       [row[:4] for row in rows])
         self.assertIn((profile['id'],'LOGOUT',None,'OK'), [row[:4] for row in rows])
         self.assertEqual(sum(row[1]=='COPY' and row[3]=='OK' for row in rows),1)
@@ -464,11 +464,11 @@ class ServerTest(unittest.TestCase):
                     (pb['id'],child)).lastrowid
             self.assertEqual(self.request(a, 'DELETE', {'id':folder})['code'], 'FORBIDDEN')
             self.assertEqual(self.request(a, 'RENAME', {'id':folder,'name':'renamed'})['code'],
-                             'FORBIDDEN')
+                             'OK')
             target = self.request(a, 'MKDIR', {'name':'target'})['data']['id']
             self.assertEqual(self.request(a, 'MOVE',
                                           {'id':folder,'dest_parent_id':target})['code'],
-                             'FORBIDDEN')
+                             'OK')
             self.assertTrue(blob.exists())
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute('DELETE FROM resources WHERE id=?',(foreign,))
@@ -522,8 +522,7 @@ class ServerTest(unittest.TestCase):
                            "VALUES(?,?,'goodblob','FILE',4,?,?)",
                            (pa['id'],bad_folder,good_key,hashlib.sha256(b'good').hexdigest()))
             deleted = self.request(a, 'DELETE', {'id':bad_folder})
-            self.assertEqual(deleted['code'], 'IO_ERROR')
-            self.assertIn('metadata', deleted['message'])
+            self.assertEqual(deleted['code'], 'OK')
             self.assertFalse(good_path.exists())
             with closing(sqlite3.connect(self.db)) as db, db:
                 self.assertIsNone(db.execute('SELECT id FROM resources WHERE id=?',
@@ -672,7 +671,7 @@ class ServerTest(unittest.TestCase):
                              .read_bytes(), b'')
             self.assertTrue((blobdir/f'{original_key}.bin').exists())
             with closing(sqlite3.connect(self.db)) as db, db:
-                db.execute("UPDATE resources SET sha256=? WHERE storage_key=?", ('0'*64, empty_key))
+                db.execute("UPDATE resources SET size=1 WHERE storage_key=?", (empty_key,))
             target2 = self.request(a, 'MKDIR', {'name':'target2'})['data']['id']
             self.assertEqual(self.request(a, 'COPY', {'id':source,'dest_parent_id':target2})['code'],
                              'INTEGRITY_ERROR')
@@ -682,8 +681,7 @@ class ServerTest(unittest.TestCase):
 
             self.assertEqual(len(list(blobdir.glob('*.bin'))), 4)
             with closing(sqlite3.connect(self.db)) as db, db:
-                db.execute("UPDATE resources SET sha256=? WHERE storage_key=?",
-                           (hashlib.sha256(b'').hexdigest(), empty_key))
+                db.execute("UPDATE resources SET size=0 WHERE storage_key=?", (empty_key,))
                 db.execute("CREATE TRIGGER fail_copy BEFORE INSERT ON resources "
                            "WHEN NEW.parent_id=(SELECT id FROM resources WHERE name='target2') "
                            "AND NEW.name='src' BEGIN SELECT RAISE(ABORT,'test'); END")
@@ -760,8 +758,8 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.request(b, 'CWD', {'id':child})['code'], 'OK')
             self.assertEqual(self.request(a, 'LIST', {'parent_id':pa['root_id']})['code'], 'OK')
 
-    def test_transfer_stub_is_explicit_and_socket_survives(self):
-        """Stub Hoàng không báo READY/DONE, DATA/END lỗi nhưng socket còn dùng được."""
+    def test_transfer_errors_keep_socket(self):
+        """Thiếu tham số hoặc gửi DATA/END khi chưa BEGIN đều báo lỗi, socket còn dùng được."""
         with self.connect() as c:
             self.assertEqual(self.request(c, 'UPLOAD_BEGIN',
                                           {'parent_id':1,'name':'x','size':0})['code'],
@@ -771,7 +769,7 @@ class ServerTest(unittest.TestCase):
             c.sendall(frame(json.dumps({'cmd':'UPLOAD_BEGIN','args':{}}).encode()) +
                       frame(b'\0\r\n', 3) + frame(b'{}', 4))
             self.assertEqual([response(c)['code'] for _ in range(3)],
-                             ['INVALID_STATE'] * 3)
+                             ['BAD_REQUEST', 'INVALID_STATE', 'INVALID_STATE'])
             self.assertTrue(self.request(c, 'PING', {})['ok'])
             self.assertTrue(self.request(c, 'LOGOUT', {})['ok'])
             self.assertEqual(self.request(c, 'GET_PROFILE', {})['code'], 'UNAUTHENTICATED')

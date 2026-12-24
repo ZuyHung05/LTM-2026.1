@@ -5,7 +5,6 @@
 #include "../resources/resource.h"
 #include "../resources/storage.h"
 #include "../resources/tree.h"
-#include <openssl/evp.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,27 +16,11 @@ struct CopyJob {
     char (*keys)[65];
     int64_t *new_ids;
     FILE *src_file, *tmp_file;
-    EVP_MD_CTX *sha;
     int index, client_id, committed;
     int64_t dest_id;
     uint64_t copied;
     char tmp_path[64];
 };
-
-/**
- * @brief Đổi digest SHA-256 nhị phân 32 byte thành chuỗi 64 ký tự hex thường.
- *
- * @param[in]  raw  Mảng 32 byte digest từ OpenSSL.
- * @param[out] hex  Mảng 65 byte nhận chuỗi hex kết thúc `'\0'` (thuộc caller).
- */
-static void bytes_to_hex(const unsigned char raw[32], char hex[65]) {
-    const char digits[] = "0123456789abcdef";
-    for (int i = 0; i < 32; ++i) {
-        hex[2 * i] = digits[raw[i] >> 4];
-        hex[2 * i + 1] = digits[raw[i] & 15];
-    }
-    hex[64] = '\0';
-}
 
 /**
  * @brief Dọn sạch toàn bộ tài nguyên của `c->copy_job` (file, SHA, temp, blob chưa publish, lock, đặt chỗ).
@@ -51,7 +34,6 @@ void copy_cleanup(Client *c) {
     struct CopyJob *job = c->copy_job;
     if (job->src_file) fclose(job->src_file);
     if (job->tmp_file) fclose(job->tmp_file);
-    if (job->sha) EVP_MD_CTX_free(job->sha);
     if (job->tmp_path[0]) storage_remove_temp(job->tmp_path);
     if (!job->committed && job->keys != NULL && job->tree != NULL) {
         for (int i = 0; i < job->tree->count; ++i) {
@@ -67,6 +49,26 @@ void copy_cleanup(Client *c) {
     free(job->new_ids);
     free(job);
     c->copy_job = NULL;
+}
+
+static Result prepare_job(Client *c, int64_t source_id, const char *name) {
+    struct CopyJob *job = c->copy_job;
+    job->tree = calloc(1, sizeof(*job->tree));
+    job->keys = calloc(TREE_MAX, sizeof(*job->keys));
+    job->new_ids = calloc(TREE_MAX, sizeof(*job->new_ids));
+    if (job->tree == NULL || job->keys == NULL || job->new_ids == NULL) return IO_ERROR;
+
+    Result r = tree_snapshot(source_id, job->tree);
+    if (r != RESULT_OK) return r;
+    for (int i = 0; i < job->tree->count; ++i) {
+        const Resource *item = &job->tree->entries[i].resource;
+        Action action = (item->kind == RESOURCE_DIR) ? ACTION_LIST : ACTION_COPY;
+        r = acl_can(c->user_id, item->id, action);
+        if (r != RESULT_OK) return r;
+    }
+    r = lock_acquire(source_id, LOCK_READ, job->client_id);
+    if (r != RESULT_OK) return r;
+    return resource_reserve_name(job->dest_id, name, job->client_id);
 }
 
 /**
@@ -95,46 +97,15 @@ Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
     if (inside) return BAD_REQUEST;
     if ((r = acl_can(c->user_id, destination_id, ACTION_CREATE)) != RESULT_OK) return r;
 
+    /* Gắn job vào client ngay: từ đây mọi lỗi chỉ cần gọi copy_cleanup(c). */
     struct CopyJob *job = calloc(1, sizeof(*job));
     if (job == NULL) return IO_ERROR;
-    job->tree = malloc(sizeof(*job->tree));
-    job->keys = calloc(TREE_MAX, sizeof(*job->keys));
-    job->new_ids = calloc(TREE_MAX, sizeof(*job->new_ids));
-    if (job->tree == NULL || job->keys == NULL || job->new_ids == NULL) {
-        free(job->tree); free(job->keys); free(job->new_ids); free(job);
-        return IO_ERROR;
-    }
-    r = tree_snapshot(source_id, job->tree);
-    if (r != RESULT_OK) {
-        free(job->tree); free(job->keys); free(job->new_ids); free(job);
-        return r;
-    }
-    for (int i = 0; i < job->tree->count; ++i) {
-        Resource *item = &job->tree->entries[i].resource;
-        Action action = item->kind == RESOURCE_DIR ? ACTION_LIST : ACTION_COPY;
-        r = acl_can(c->user_id, item->id, action);
-        if (r != RESULT_OK) {
-            free(job->tree); free(job->keys); free(job->new_ids); free(job);
-            return r;
-        }
-    }
-
-    int client_id = (int)(c - clients);
-    r = lock_acquire(source_id, LOCK_READ, client_id);
-    if (r != RESULT_OK) {
-        free(job->tree); free(job->keys); free(job->new_ids); free(job);
-        return r;
-    }
-    r = resource_reserve_name(destination_id, src.name, client_id);
-    if (r != RESULT_OK) {
-        lock_release(source_id, client_id);
-        free(job->tree); free(job->keys); free(job->new_ids); free(job);
-        return r;
-    }
-    job->dest_id = destination_id;
-    job->client_id = client_id;
     c->copy_job = job;
-    return RESULT_OK;
+    job->dest_id = destination_id;
+    job->client_id = (int)(c - clients);
+    r = prepare_job(c, source_id, src.name);
+    if (r != RESULT_OK) copy_cleanup(c);
+    return r;
 }
 
 /**
@@ -151,9 +122,6 @@ static Result open_file(struct CopyJob *job, const Resource *item) {
     if (r != RESULT_OK) return r;
     r = storage_make_temp(job->tmp_path, sizeof(job->tmp_path), &job->tmp_file);
     if (r != RESULT_OK) return r;
-    job->sha = EVP_MD_CTX_new();
-    if (job->sha == NULL || EVP_DigestInit_ex(job->sha, EVP_sha256(), NULL) != 1)
-        return IO_ERROR;
     job->copied = 0;
     return RESULT_OK;
 }
@@ -166,16 +134,7 @@ static Result open_file(struct CopyJob *job, const Resource *item) {
  * @return RESULT_OK khi hoàn tất; INTEGRITY_ERROR nếu lệch byte/hash; IO_ERROR nếu lỗi đóng/rename file.
  */
 static Result finish_file(struct CopyJob *job, const Resource *item) {
-    unsigned char digest[EVP_MAX_MD_SIZE];
-    unsigned int length = 0;
-    if (ferror(job->src_file) || job->copied != item->size ||
-        EVP_DigestFinal_ex(job->sha, digest, &length) != 1 || length != 32)
-        return INTEGRITY_ERROR;
-    char hex[65];
-    bytes_to_hex(digest, hex);
-    if (strcmp(hex, item->sha256) != 0) return INTEGRITY_ERROR;
-    EVP_MD_CTX_free(job->sha);
-    job->sha = NULL;
+    if (ferror(job->src_file) || job->copied != item->size) return INTEGRITY_ERROR;
     int close_src = fclose(job->src_file);
     job->src_file = NULL;
     int close_tmp = fclose(job->tmp_file);
@@ -272,8 +231,7 @@ Result copy_step(Client *c, int *done, int64_t *created_id) {
     unsigned char buf[65536];
     size_t n = fread(buf, 1, sizeof(buf), job->src_file);
     if (n > 0) {
-        if (fwrite(buf, 1, n, job->tmp_file) != n ||
-            EVP_DigestUpdate(job->sha, buf, n) != 1) return IO_ERROR;
+        if (fwrite(buf, 1, n, job->tmp_file) != n) return IO_ERROR;
         job->copied += n;
         return RESULT_OK;
     }

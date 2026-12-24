@@ -40,4 +40,8 @@ int command_dispatch(Client *c, const Frame *f);
  */
 int command_copy_finished(Client *c, Result result, int64_t created_id);
 
+/* Dùng cho thao tác kết thúc sau nhiều lượt select(): ghi audit / ghi audit và trả RESPONSE. */
+void command_audit(Client *c, const char *action, int64_t resource_id, Result result);
+int command_transfer_finished(Client *c, const char *action, Result result, int64_t id);
+
 #endif

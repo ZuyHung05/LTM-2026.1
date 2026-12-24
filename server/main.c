@@ -27,6 +27,19 @@ static void find_schema_path(const char *argv0, char *out, size_t size) {
 }
 
 /**
+ * @brief Đổi chuỗi cổng thành số trong khoảng 1..65535.
+ *
+ * @param[in] text  Chuỗi cổng lấy từ dòng lệnh.
+ * @return Số cổng nếu hợp lệ; -1 nếu rỗng, có ký tự thừa hoặc ngoài khoảng.
+ */
+static int parse_port(const char *text) {
+    char *end = NULL;
+    long value = strtol(text, &end, 10);
+    if (*text == '\0' || *end != '\0' || value < 1 || value > 65535) return -1;
+    return (int)value;
+}
+
+/**
  * @brief Điểm vào chính của TCP File Server: khởi tạo socket, SQLite, storage và chạy `select()`.
  *
  * Cách chạy: `./file_server [port] [db_path] [schema_path]`.
@@ -36,8 +49,8 @@ static void find_schema_path(const char *argv0, char *out, size_t size) {
  * @return 0 khi dừng sạch bởi SIGINT/SIGTERM; 1 khi tham số, socket, DB hoặc storage lỗi.
  */
 int main(int argc, char **argv) {
-    int port = (argc >= 2) ? atoi(argv[1]) : 1234;
-    if (port < 1 || port > 65535) {
+    int port = (argc >= 2) ? parse_port(argv[1]) : 1234;
+    if (port < 0) {
         fprintf(stderr, "Port khong hop le\n");
         return 1;
     }

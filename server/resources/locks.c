@@ -83,7 +83,7 @@ void lock_release(int64_t id, int client) {
  * @param[out] busy  Nhận 1 nếu có khóa xung đột, 0 nếu rảnh (thuộc caller).
  * @return RESULT_OK khi kiểm tra xong; mã lỗi từ `resource_is_descendant()` nếu DB lỗi.
  */
-Result lock_busy_tree_checked(int64_t root, int *busy) {
+Result lock_busy_tree(int64_t root, int *busy) {
     *busy = 0;
     for (int i = 0; i < MAX_LOCKS; ++i) {
         if (locks[i].used) {
@@ -97,18 +97,6 @@ Result lock_busy_tree_checked(int64_t root, int *busy) {
         }
     }
     return RESULT_OK;
-}
-
-/**
- * @brief Wrapper đơn giản kiểm tra cây có đang bị khóa hay không (lỗi DB được xem là bận).
- *
- * @param[in] root  ID gốc cây cần kiểm tra.
- * @return 1 nếu bận hoặc lỗi DB; 0 nếu hoàn toàn rảnh.
- */
-int lock_busy_tree(int64_t root) {
-    int busy = 1;
-    if (lock_busy_tree_checked(root, &busy) != RESULT_OK) return 1;
-    return busy;
 }
 
 /**
@@ -191,7 +179,7 @@ void reservation_release(int64_t parent, const char *name, int client) {
  * @param[out] busy  Nhận 1 nếu có đặt chỗ trong cây, 0 nếu rảnh (thuộc caller).
  * @return RESULT_OK khi kiểm tra xong; mã lỗi từ `resource_is_descendant()` nếu DB lỗi.
  */
-Result reservation_busy_tree_checked(int64_t root, int *busy) {
+Result reservation_busy_tree(int64_t root, int *busy) {
     *busy = 0;
     for (int i = 0; i < MAX_RESERVES; ++i) {
         if (reserves[i].used) {
@@ -202,18 +190,6 @@ Result reservation_busy_tree_checked(int64_t root, int *busy) {
         }
     }
     return RESULT_OK;
-}
-
-/**
- * @brief Wrapper đơn giản kiểm tra đặt chỗ trong cây (lỗi DB được xem là bận).
- *
- * @param[in] root  ID gốc cây cần kiểm tra.
- * @return 1 nếu có đặt chỗ hoặc lỗi DB; 0 nếu rảnh.
- */
-int reservation_busy_tree(int64_t root) {
-    int busy = 1;
-    if (reservation_busy_tree_checked(root, &busy) != RESULT_OK) return 1;
-    return busy;
 }
 
 /**

@@ -1,0 +1,161 @@
+#include "manifest.h"
+#include "../database/db.h"
+#include "../permissions/acl.h"
+#include "../protocol/json_args.h"
+#include "../resources/locks.h"
+#include "../resources/resource.h"
+#include "../resources/tree.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PATH_CAP 4096
+#define PAGE_BYTES 14000 /* Nhỏ hơn CONTROL_MAX để cả trang vừa trong một frame. */
+
+/** @brief Tìm thư mục con theo tên; trả NOT_FOUND nếu không có. */
+static Result find_folder(int64_t parent_id, const char *name, int64_t *id) {
+    sqlite3_stmt *stmt =
+        db_prepare("SELECT id FROM resources WHERE parent_id = ? AND name = ? AND kind = 'DIR'");
+    if (stmt == NULL) return IO_ERROR;
+    sqlite3_bind_int64(stmt, 1, parent_id);
+    sqlite3_bind_text(stmt, 2, name, -1, SQLITE_TRANSIENT);
+    int step = sqlite3_step(stmt);
+    if (step == SQLITE_ROW) *id = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (step == SQLITE_ROW) return RESULT_OK;
+    return (step == SQLITE_DONE) ? NOT_FOUND : IO_ERROR;
+}
+
+/**
+ * @brief Đi theo đường dẫn "a/b/ten" từ `*folder_id`; dừng ở thư mục chứa mục cuối.
+ *
+ * @param[in,out] path       Bản sao đường dẫn; hàm thay dấu '/' bằng '\0'.
+ * @param[in,out] folder_id  Vào là thư mục gốc, ra là thư mục cha của mục cuối.
+ * @param[out]    name       Trỏ tới tên mục cuối trong `path`.
+ */
+static Result walk_path(char *path, int64_t *folder_id, char **name) {
+    char *slash;
+    while ((slash = strchr(path, '/')) != NULL) {
+        *slash = '\0';
+        Result r = find_folder(*folder_id, path, folder_id);
+        if (r != RESULT_OK) return r;
+        path = slash + 1;
+    }
+    *name = path;
+    return resource_valid_name(path) ? RESULT_OK : BAD_REQUEST;
+}
+
+/** @brief Xử lý một mục manifest: DIR thì tạo thư mục, FILE thì chỉ tìm thư mục cha. */
+static Result add_entry(Client *c, int64_t root_id, const cJSON *entry, int64_t *folder_id) {
+    const cJSON *path = cJSON_GetObjectItemCaseSensitive(entry, "path");
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(entry, "kind");
+    if (!cJSON_IsString(path) || !cJSON_IsString(kind) || strlen(path->valuestring) >= PATH_CAP)
+        return BAD_REQUEST;
+    char copy[PATH_CAP];
+    char *name = NULL;
+    strcpy(copy, path->valuestring);
+    *folder_id = root_id;
+    Result r = walk_path(copy, folder_id, &name);
+    if (r != RESULT_OK) return r;
+    r = acl_can(c->user_id, *folder_id, ACTION_CREATE);
+    if (r != RESULT_OK) return r;
+    if (strcmp(kind->valuestring, "FILE") == 0) return RESULT_OK;
+    if (strcmp(kind->valuestring, "DIR") != 0) return BAD_REQUEST;
+
+    int slot = (int)(c - clients);
+    int64_t parent_id = *folder_id;
+    r = resource_reserve_name(parent_id, name, slot);
+    if (r != RESULT_OK) return r;
+    r = resource_mkdir(c->user_id, parent_id, name, folder_id);
+    reservation_release(parent_id, name, slot);
+    return r;
+}
+
+/**
+ * @brief Xử lý MANIFEST_PAGE {parent_id, entries:[{path, kind}]}, cha phải đứng trước con.
+ *
+ * @param[out] data  `{folder_ids:[...]}` cùng thứ tự với entries: với DIR là ID thư mục vừa tạo,
+ *                   với FILE là ID thư mục để client gọi UPLOAD_BEGIN.
+ */
+Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
+    if (!c->authenticated) return UNAUTHENTICATED;
+    int64_t root_id = 0;
+    const cJSON *entries = cJSON_GetObjectItemCaseSensitive(args, "entries");
+    if (!json_id(cJSON_GetObjectItemCaseSensitive(args, "parent_id"), &root_id) ||
+        !cJSON_IsArray(entries))
+        return BAD_REQUEST;
+
+    *data = cJSON_CreateObject();
+    cJSON *ids = cJSON_AddArrayToObject(*data, "folder_ids");
+    const cJSON *entry = NULL;
+    cJSON_ArrayForEach(entry, entries) {
+        int64_t folder_id = 0;
+        Result r = add_entry(c, root_id, entry, &folder_id);
+        if (r != RESULT_OK) return r;
+        cJSON_AddItemToArray(ids, cJSON_CreateNumber((double)folder_id));
+    }
+    return RESULT_OK;
+}
+
+/** @brief Ghép đường dẫn "goc/a/b" của một mục trong snapshot; trả 0 nếu quá dài. */
+static int entry_path(const TreeSnapshot *tree, int index, char out[PATH_CAP]) {
+    const TreeEntry *entry = &tree->entries[index];
+    out[0] = '\0';
+    if (entry->parent_index >= 0) {
+        if (!entry_path(tree, entry->parent_index, out)) return 0;
+        if (strlen(out) + 1 >= PATH_CAP) return 0;
+        strcat(out, "/");
+    }
+    if (strlen(out) + strlen(entry->resource.name) >= PATH_CAP) return 0;
+    strcat(out, entry->resource.name);
+    return 1;
+}
+
+/** @brief Thêm các mục từ `index` vào trang cho tới khi đầy; trả vị trí mục tiếp theo. */
+static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *entries) {
+    size_t used = 0;
+    char path[PATH_CAP];
+    for (; *index < tree->count; ++*index) {
+        const Resource *item = &tree->entries[*index].resource;
+        Result r = acl_can(c->user_id, item->id,
+                           item->kind == RESOURCE_DIR ? ACTION_LIST : ACTION_READ);
+        if (r != RESULT_OK) return r; /* Báo lỗi rõ, không âm thầm bỏ sót file. */
+        if (!entry_path(tree, *index, path)) return TOO_LARGE;
+        used += 2 * strlen(path) + 100; /* Ký tự " trong tên chiếm 2 byte khi ghi JSON. */
+        if (used > PAGE_BYTES) return RESULT_OK;
+
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", (double)item->id);
+        cJSON_AddStringToObject(entry, "path", path);
+        cJSON_AddStringToObject(entry, "kind", item->kind == RESOURCE_DIR ? "DIR" : "FILE");
+        cJSON_AddNumberToObject(entry, "size", (double)item->size);
+        cJSON_AddItemToArray(entries, entry);
+    }
+    return RESULT_OK;
+}
+
+/**
+ * @brief Xử lý GET_MANIFEST {id, cursor?}: duyệt DFS cây và trả một trang.
+ *
+ * @param[out] data  `{entries:[{id, path, kind, size}], next_cursor}`; null khi hết.
+ */
+Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
+    if (!c->authenticated) return UNAUTHENTICATED;
+    int64_t id = 0, cursor = 0;
+    if (!json_id(cJSON_GetObjectItemCaseSensitive(args, "id"), &id) ||
+        !optional_id(args, "cursor", 0, &cursor) || cursor > TREE_MAX)
+        return BAD_REQUEST;
+    TreeSnapshot *tree = malloc(sizeof(*tree));
+    if (tree == NULL) return IO_ERROR;
+
+    Result r = tree_snapshot(id, tree);
+    int index = (int)cursor;
+    if (r == RESULT_OK) {
+        *data = cJSON_CreateObject();
+        r = fill_page(c, tree, &index, cJSON_AddArrayToObject(*data, "entries"));
+        if (index < tree->count) cJSON_AddNumberToObject(*data, "next_cursor", index);
+        else cJSON_AddNullToObject(*data, "next_cursor");
+    }
+    free(tree);
+    return r;
+}

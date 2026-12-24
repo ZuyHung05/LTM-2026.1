@@ -34,7 +34,7 @@ int main(void) {
     assert(reservation_acquire(b, "new", 2) == BUSY);
     assert(reservation_acquire(c, "new", 2) == RESULT_OK);
     int busy = 0;
-    assert(reservation_busy_tree_checked(1, &busy) == RESULT_OK && busy);
+    assert(reservation_busy_tree(1, &busy) == RESULT_OK && busy);
     lock_release_client(0);
     lock_release_client(1);
     lock_release_client(2);
@@ -60,7 +60,7 @@ int main(void) {
     assert(sqlite3_step(remove_stmt) == SQLITE_DONE);
     sqlite3_finalize(remove_stmt);
     assert(sqlite3_exec(db_handle(), "PRAGMA foreign_keys=ON", NULL, NULL, NULL) == SQLITE_OK);
-    assert(lock_busy_tree_checked(1, &busy) == NOT_FOUND);
+    assert(lock_busy_tree(1, &busy) == NOT_FOUND);
     lock_release_client(0);
     free(tree);
     db_close();

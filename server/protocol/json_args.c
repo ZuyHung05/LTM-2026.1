@@ -41,3 +41,20 @@ int optional_id(const cJSON *args, const char *key, int64_t fallback, int64_t *o
     }
     return json_id(item, out);
 }
+
+int page_args(const cJSON *args, int default_limit, int max_limit, int *limit,
+              int64_t *after_id) {
+    int64_t n = default_limit;
+    if (!optional_id(args, "limit", default_limit, &n) || n > max_limit) return 0;
+    *limit = (int)n;
+
+    const cJSON *after = cJSON_GetObjectItemCaseSensitive(args, "after_id");
+    *after_id = 0;
+    if (after == NULL || (cJSON_IsNumber(after) && after->valuedouble == 0)) return 1;
+    return json_id(after, after_id);
+}
+
+void add_next_cursor(cJSON *data, int64_t next) {
+    if (next > 0) cJSON_AddNumberToObject(data, "next_after_id", (double)next);
+    else cJSON_AddNullToObject(data, "next_after_id");
+}

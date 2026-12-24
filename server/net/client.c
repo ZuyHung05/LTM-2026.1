@@ -1,5 +1,6 @@
 #include "client.h"
 #include "../copy/copy.h"
+#include "../protocol/command.h"
 #include "../resources/locks.h"
 #include "../transfer/transfer.h"
 #include "../utils/audit.h"
@@ -52,7 +53,10 @@ void client_remove(int index) {
             fprintf(stderr, "Audit failed: action=COPY code=IO_ERROR\n");
         copy_cleanup(&clients[index]);
     }
-    transfer_cleanup(&clients[index]);
+    if (clients[index].transfer != NULL) {
+        command_audit(&clients[index], "TRANSFER", 0, IO_ERROR); /* Mất kết nối giữa chừng. */
+        transfer_cleanup(&clients[index]);
+    }
     lock_release_client(index);
 
     if (clients[index].fd >= 0) {
