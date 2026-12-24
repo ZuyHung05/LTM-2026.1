@@ -403,7 +403,6 @@ class ServerTest(unittest.TestCase):
             (pathlib.Path(self.temp.name)/'storage/blobs'/f'{key}.bin').write_bytes(content)
             digest = hashlib.sha256(content).hexdigest()
             with closing(sqlite3.connect(self.db)) as db, db:
-                # // TODO(Hoang): temporary stub — fixture file khi upload chưa tích hợp.
                 file_id = db.execute(
                     "INSERT INTO resources(owner_id,parent_id,name,kind,size,storage_key,sha256) "
                     "VALUES(?,?,'sample','FILE',?,?,?)",
@@ -547,7 +546,6 @@ class ServerTest(unittest.TestCase):
             shared = self.request(a, 'MKDIR', {'name':'match%shared'})['data']['id']
             other = self.request(a, 'MKDIR', {'name':'match_other'})['data']['id']
             with closing(sqlite3.connect(self.db)) as db, db:
-                # // TODO(Hoang): temporary stub — GRANT/SET_VISIBILITY chưa được bàn giao.
                 db.execute("UPDATE resources SET visibility='PUBLIC' WHERE id=?", (public,))
                 db.execute("UPDATE resources SET visibility='SHARED' WHERE id=?", (shared,))
                 db.execute("INSERT INTO acl(resource_id,user_id,permissions) VALUES(?,?,5)",
@@ -615,7 +613,6 @@ class ServerTest(unittest.TestCase):
             (blobdir/f'{original_key}.bin').write_bytes(payload)
             (blobdir/f'{empty_key}.bin').write_bytes(b'')
             with closing(sqlite3.connect(self.db)) as db, db:
-                # // TODO(Hoang): temporary stub — fixture blob thật khi upload chưa có.
                 db.execute("INSERT INTO resources(owner_id,parent_id,name,kind,size,storage_key,sha256) "
                            "VALUES(?,?,'data','FILE',?,?,?)",
                            (profile['id'],nested,len(payload),original_key,
@@ -704,11 +701,8 @@ class ServerTest(unittest.TestCase):
             self.request(c, 'LOGIN', {'username':'aclc','password':'password123'})
             hidden = self.request(a, 'MKDIR', {'name':'hidden'})['data']['id']
             shared = self.request(a, 'MKDIR', {'parent_id':hidden,'name':'shared'})['data']['id']
-            with closing(sqlite3.connect(self.db)) as db, db:
-                # // TODO(Hoang): temporary stub — quyền tạo bằng fixture cho tới GRANT thật.
-                db.execute("UPDATE resources SET visibility='SHARED' WHERE id=?", (shared,))
-                db.execute('INSERT INTO acl(resource_id,user_id,permissions) VALUES(?,?,5)',
-                           (shared, pb['id']))
+            self.assertTrue(self.request(a, 'GRANT',
+                                         {'id':shared,'username':'aclb','permissions':5})['ok'])
             self.assertEqual(self.request(b, 'CWD', {'id':hidden})['code'], 'FORBIDDEN')
             self.assertTrue(self.request(b, 'CWD', {'id':shared})['ok'])
             self.assertEqual(self.request(c, 'CWD', {'id':shared})['code'], 'FORBIDDEN')
@@ -729,17 +723,14 @@ class ServerTest(unittest.TestCase):
                              ['logical_path'], '/shared')
             self.assertEqual(self.request(b, 'LIST_SHARED', {})['data']['items'][0]
                              ['permissions'], 5)
-            with closing(sqlite3.connect(self.db)) as db, db:
-                db.execute('UPDATE acl SET permissions=7 WHERE resource_id=? AND user_id=?',
-                           (shared, pb['id']))
+            self.assertTrue(self.request(a, 'GRANT',
+                                         {'id':shared,'username':'aclb','permissions':7})['ok'])
             child = self.request(b, 'MKDIR', {'parent_id':shared,'name':'child'})['data']['id']
             self.assertEqual(self.request(b, 'RENAME',
                                           {'id':shared,'name':'nope'})['code'], 'FORBIDDEN')
             self.assertTrue(self.request(b, 'RENAME', {'id':child,'name':'renamed'})['ok'])
             self.assertTrue(self.request(b, 'LIST', {'parent_id':shared})['ok'])
-            with closing(sqlite3.connect(self.db)) as db, db:
-                db.execute('DELETE FROM acl WHERE resource_id=? AND user_id=?',
-                           (shared, pb['id']))
+            self.assertTrue(self.request(a, 'REVOKE', {'id':shared,'username':'aclb'})['ok'])
             self.assertEqual(self.request(b, 'CWD', {'id':child})['code'], 'FORBIDDEN')
             self.assertEqual(self.request(b, 'LIST', {'parent_id':shared})['code'], 'FORBIDDEN')
             self.assertEqual(self.request(b, 'LIST_SHARED', {})['data']['items'], [])
@@ -749,8 +740,8 @@ class ServerTest(unittest.TestCase):
             self.assertNotIn(shared, [item['id'] for item in self.request(
                 b, 'SEARCH', {'query':'shared'})['data']['items']])
             self.assertEqual(self.request(c, 'SEARCH', {'query':'shared'})['data']['items'], [])
-            with closing(sqlite3.connect(self.db)) as db, db:
-                db.execute("UPDATE resources SET visibility='PUBLIC' WHERE id=?", (shared,))
+            self.assertTrue(self.request(a, 'SET_VISIBILITY',
+                                         {'id':shared,'visibility':'PUBLIC'})['ok'])
             self.assertTrue(self.request(c, 'CWD', {'id':shared})['ok'])
             self.assertEqual(self.request(c, 'MKDIR',
                                           {'parent_id':shared,'name':'nope'})['code'], 'FORBIDDEN')
@@ -789,7 +780,6 @@ class ServerTest(unittest.TestCase):
             key = '9' * 64
             (pathlib.Path(self.temp.name)/'storage/blobs'/f'{key}.bin').write_bytes(payload)
             with closing(sqlite3.connect(self.db)) as db, db:
-                # // TODO(Hoang): temporary stub — fixture blob thật khi upload chưa có.
                 file_id = db.execute(
                     "INSERT INTO resources(owner_id,parent_id,name,kind,size,storage_key,sha256) "
                     "VALUES(?,?,'large','FILE',?,?,?)",
@@ -970,3 +960,33 @@ class ServerTest(unittest.TestCase):
             rows = db.execute('SELECT action, result FROM audit_logs').fetchall()
         self.assertIn(('UNKNOWN_COMMAND', 'BAD_REQUEST'), rows)
         self.assertNotIn('matkhau123', str(rows))
+
+    def test_list_limits_long_names_and_bad_port(self):
+        """LIST chặn limit > 20 hoặc số thập phân, đi hết 50 tên dài 242B; port 80abc thoát mã 1."""
+        bad_port = subprocess.run([str(ROOT/'server/file_server'), '80abc'],
+                                  cwd=self.temp.name, capture_output=True, timeout=5, check=False)
+        self.assertEqual(bad_port.returncode, 1)
+
+        with self.connect() as c:
+            profile = self.request(c, 'REGISTER',
+                                   {'username':'listlong','password':'password123'})['data']
+            self.assertTrue(self.request(c, 'LOGIN',
+                                         {'username':'listlong','password':'password123'})['ok'])
+            self.assertEqual(self.request(c, 'LIST', {'limit':21})['code'], 'BAD_REQUEST')
+            self.assertEqual(self.request(c, 'LIST', {'limit':2.5})['code'], 'BAD_REQUEST')
+            names = [f'd{i:02d}_' + 'x' * 238 for i in range(50)]
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.executemany(
+                    "INSERT INTO resources(owner_id,parent_id,name,kind) VALUES(?,?,?,'DIR')",
+                    [(profile['id'], profile['root_id'], name) for name in names])
+            seen = []
+            cursor = 0
+            while True:
+                args = {} if cursor == 0 else {'after_id':cursor}
+                res = self.request(c, 'LIST', args)
+                self.assertEqual(res['code'], 'OK')
+                seen.extend(item['name'] for item in res['data']['items'])
+                cursor = res['data']['next_after_id']
+                if cursor is None:
+                    break
+            self.assertEqual(seen, names)
