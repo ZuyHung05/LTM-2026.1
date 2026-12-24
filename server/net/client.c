@@ -10,7 +10,9 @@
 /* Mảng quản lý tối đa 30 client kết nối đồng thời (slot trống có fd == -1). */
 Client clients[MAX_CLIENTS];
 
-/* Đặt toàn bộ 30 slot về trạng thái trống. */
+/**
+ * @brief Đặt toàn bộ `MAX_CLIENTS` slot về trạng thái trống (`fd = -1`, các trường về 0).
+ */
 void clients_init(void) {
     memset(clients, 0, sizeof(clients));
     for (int i = 0; i < MAX_CLIENTS; ++i) {
@@ -18,7 +20,12 @@ void clients_init(void) {
     }
 }
 
-/* Tìm slot trống đầu tiên và gán socket fd mới; trả index (0..29) hoặc -1 nếu đầy. */
+/**
+ * @brief Tìm slot trống đầu tiên và tiếp nhận quyền sở hữu socket `fd` mới.
+ *
+ * @param[in] fd  Socket client vừa `accept()` và đã đặt non-blocking.
+ * @return Chỉ số slot `0..MAX_CLIENTS-1` nếu thêm thành công; -1 nếu bảng đã đầy (caller tự `close`).
+ */
 int client_add(int fd) {
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         if (clients[i].fd == -1) {
@@ -31,7 +38,13 @@ int client_add(int fd) {
     return -1;
 }
 
-/* Đóng socket, dọn copy_job + lock và xóa trắng session của slot `index`. */
+/**
+ * @brief Dọn dẹp `copy_job`, `transfer`, khóa/đặt chỗ, đóng socket và xóa trắng slot `index`.
+ *
+ * Nếu kết nối bị ngắt giữa `COPY` sẽ ghi audit `IO_ERROR` với detail `DISCONNECTED`.
+ *
+ * @param[in] index  Chỉ số slot hợp lệ trong mảng `clients` (`0..MAX_CLIENTS-1`).
+ */
 void client_remove(int index) {
     if (clients[index].copy_job != NULL) {
         if (audit_log(clients[index].user_id, "COPY", clients[index].copy_source_id, "IO_ERROR",

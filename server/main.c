@@ -10,7 +10,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-/* Tìm file database/schema.sql nằm cạnh file thực thi file_server. */
+/**
+ * @brief Tìm đường dẫn mặc định tới `database/schema.sql` nằm cạnh file thực thi.
+ *
+ * @param[in]  argv0  Đường dẫn lệnh khởi chạy chương trình (`argv[0]`).
+ * @param[out] out    Bộ đệm nhận đường dẫn kết quả (thuộc caller).
+ * @param[in]  size   Kích thước bộ đệm `out` tính theo byte.
+ */
 static void find_schema_path(const char *argv0, char *out, size_t size) {
     const char *slash = strrchr(argv0, '/');
     if (slash != NULL) {
@@ -20,7 +26,15 @@ static void find_schema_path(const char *argv0, char *out, size_t size) {
     }
 }
 
-/* Cách chạy: ./file_server [port] [db_path] [schema_path] */
+/**
+ * @brief Điểm vào chính của TCP File Server: khởi tạo socket, SQLite, storage và chạy `select()`.
+ *
+ * Cách chạy: `./file_server [port] [db_path] [schema_path]`.
+ *
+ * @param[in] argc  Số lượng tham số dòng lệnh.
+ * @param[in] argv  Mảng chuỗi tham số dòng lệnh.
+ * @return 0 khi dừng sạch bởi SIGINT/SIGTERM; 1 khi tham số, socket, DB hoặc storage lỗi.
+ */
 int main(int argc, char **argv) {
     int port = (argc >= 2) ? atoi(argv[1]) : 1234;
     if (port < 1 || port > 65535) {

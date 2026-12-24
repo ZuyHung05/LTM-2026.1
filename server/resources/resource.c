@@ -6,7 +6,12 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Tên hợp lệ: dài 1..255 byte, khác "." / "..", không chứa dấu phân cách '/' hoặc '\\'. */
+/**
+ * @brief Kiểm tra tên file/thư mục hợp lệ (1..255 byte, không là `.`/`..`, không chứa `/`, `\`, control).
+ *
+ * @param[in] name  Chuỗi tên cần kiểm tra (có thể NULL).
+ * @return 1 nếu tên hợp lệ; 0 nếu không hợp lệ.
+ */
 int resource_valid_name(const char *name) {
     if (name == NULL) {
         return 0;
@@ -25,7 +30,12 @@ int resource_valid_name(const char *name) {
     return 1;
 }
 
-/* Đọc 1 dòng SELECT (9 cột cố định) của bảng `resources` vào struct `Resource`. */
+/**
+ * @brief Đọc 9 cột cố định từ kết quả truy vấn bảng `resources` vào struct `Resource`.
+ *
+ * @param[in]  stmt  Statement SQLite đang đứng tại một dòng `SQLITE_ROW`.
+ * @param[out] out   Struct nhận dữ liệu đã sao chép (thuộc caller).
+ */
 static void read_row(sqlite3_stmt *stmt, Resource *out) {
     memset(out, 0, sizeof(*out));
     out->id = sqlite3_column_int64(stmt, 0);
@@ -49,7 +59,13 @@ static void read_row(sqlite3_stmt *stmt, Resource *out) {
     if (hash) snprintf(out->sha256, sizeof(out->sha256), "%s", hash);
 }
 
-/* Tra cứu 1 file/thư mục theo ID trong bảng `resources`. */
+/**
+ * @brief Tra cứu metadata của một tài nguyên theo ID trong bảng `resources`.
+ *
+ * @param[in]  id   ID tài nguyên dương cần đọc.
+ * @param[out] out  Struct nhận metadata nếu tìm thấy (thuộc caller).
+ * @return RESULT_OK khi tìm thấy; BAD_REQUEST nếu tham số sai; NOT_FOUND nếu không có; IO_ERROR nếu lỗi DB.
+ */
 Result resource_get(int64_t id, Resource *out) {
     if (id <= 0 || out == NULL) {
         return BAD_REQUEST;
@@ -75,7 +91,19 @@ Result resource_get(int64_t id, Resource *out) {
     return r;
 }
 
-/* Liệt kê tối đa `limit` mục con sau `after_id`; gọi `visit()` cho từng mục. */
+/**
+ * @brief Liệt kê tối đa `limit` mục con của `parent_id` có `id > after_id` theo thứ tự ID tăng dần.
+ *
+ * Dùng `LIMIT limit + 1` để biết còn trang tiếp theo; gọi `visit()` cho từng mục.
+ *
+ * @param[in]     parent_id      ID thư mục cha cần liệt kê.
+ * @param[in]     after_id       Con trỏ ID trang trước (0 cho trang đầu).
+ * @param[in]     limit          Số mục tối đa trong trang.
+ * @param[in]     visit          Callback xử lý từng mục con (trả < 0 để dừng lỗi).
+ * @param[in,out] context        Ngữ cảnh truyền vào `visit`.
+ * @param[out]    next_after_id  Nhận ID cuối đã xét nếu còn trang sau, hoặc 0 khi hết (thuộc caller).
+ * @return RESULT_OK khi đọc xong trang; IO_ERROR nếu truy vấn SQLite hoặc callback lỗi.
+ */
 Result resource_list(int64_t parent_id, int64_t after_id, int limit, ResourceVisit visit,
                      void *context, int64_t *next_after_id) {
     *next_after_id = 0;
@@ -118,7 +146,15 @@ Result resource_list(int64_t parent_id, int64_t after_id, int limit, ResourceVis
     return r;
 }
 
-/* Tạo thư mục mới (DIR, PRIVATE) dưới `parent_id`; trả ID mới vào `*id`. */
+/**
+ * @brief Tạo thư mục con mới (`DIR`, `PRIVATE`) dưới `parent_id` trong SQLite.
+ *
+ * @param[in]  owner_id   ID người sở hữu thư mục mới.
+ * @param[in]  parent_id  ID thư mục cha đích.
+ * @param[in]  name       Tên thư mục hợp lệ.
+ * @param[out] id         Con trỏ nhận ID vừa tạo khi thành công (thuộc caller).
+ * @return RESULT_OK, BAD_REQUEST, NOT_FOUND, CONFLICT (trùng tên) hoặc IO_ERROR.
+ */
 Result resource_mkdir(int64_t owner_id, int64_t parent_id, const char *name, int64_t *id) {
     if (!resource_valid_name(name)) {
         return BAD_REQUEST;
@@ -151,7 +187,13 @@ Result resource_mkdir(int64_t owner_id, int64_t parent_id, const char *name, int
     return r;
 }
 
-/* Đổi tên file/thư mục trong SQLite (cấm đổi tên root, không đụng file blob trên đĩa). */
+/**
+ * @brief Đổi tên tài nguyên trong bảng `resources` (cấm đổi tên root, không đụng blob trên đĩa).
+ *
+ * @param[in] id    ID tài nguyên cần đổi tên.
+ * @param[in] name  Tên mới hợp lệ.
+ * @return RESULT_OK, BAD_REQUEST, NOT_FOUND, FORBIDDEN (nếu là root), CONFLICT hoặc IO_ERROR.
+ */
 Result resource_rename(int64_t id, const char *name) {
     if (!resource_valid_name(name)) {
         return BAD_REQUEST;
@@ -175,7 +217,14 @@ Result resource_rename(int64_t id, const char *name) {
     return r;
 }
 
-/* Kiểm tra tên chưa có trong SQLite rồi giữ chỗ trong RAM (tránh 2 client tạo trùng tên). */
+/**
+ * @brief Kiểm tra tên chưa tồn tại trong thư mục cha trên SQLite rồi đặt chỗ tên trong RAM.
+ *
+ * @param[in] parent_id  ID thư mục cha đích.
+ * @param[in] name       Tên tài nguyên muốn tạo/đổi/di chuyển tới.
+ * @param[in] client_id  Chỉ số slot client giữ đặt chỗ.
+ * @return RESULT_OK, BAD_REQUEST, NOT_FOUND, CONFLICT (đã tồn tại/đã đặt chỗ), BUSY hoặc IO_ERROR.
+ */
 Result resource_reserve_name(int64_t parent_id, const char *name, int client_id) {
     if (!resource_valid_name(name)) {
         return BAD_REQUEST;
@@ -202,7 +251,15 @@ Result resource_reserve_name(int64_t parent_id, const char *name, int client_id)
     return reservation_acquire(parent_id, name, client_id);
 }
 
-/* Lưu dòng FILE mới vào SQLite sau khi đã ghi xong blob trên đĩa (rồi nhả reservation). */
+/**
+ * @brief Ghi metadata FILE mới vào SQLite sau khi blob đã commit rồi nhả đặt chỗ tên.
+ *
+ * Yêu cầu `in->client_id` đang sở hữu đặt chỗ `(in->parent_id, in->name)`.
+ *
+ * @param[in]  in           Thông tin file đã kiểm tra size/SHA-256 (mượn chuỗi trong lời gọi).
+ * @param[out] resource_id  Con trỏ nhận ID dòng FILE vừa chèn (thuộc caller).
+ * @return RESULT_OK, BAD_REQUEST, CONFLICT hoặc IO_ERROR.
+ */
 Result resource_commit_upload(const UploadCommit *in, int64_t *resource_id) {
     if (in == NULL || resource_id == NULL || !resource_valid_name(in->name) ||
         !reservation_owned(in->parent_id, in->name, in->client_id)) {
@@ -233,7 +290,16 @@ Result resource_commit_upload(const UploadCommit *in, int64_t *resource_id) {
     return r;
 }
 
-/* Đi ngược `parent_id` từ `node_id` lên gốc: trả `*inside = 1` nếu gặp `root_id`. */
+/**
+ * @brief Kiểm tra `node_id` có trùng với `root_id` hoặc nằm trong cây con của `root_id` không.
+ *
+ * Đi ngược chuỗi `parent_id` từ `node_id` lên tới gốc.
+ *
+ * @param[in]  node_id  ID nút bắt đầu kiểm tra.
+ * @param[in]  root_id  ID nút tổ tiên nghi vấn.
+ * @param[out] inside   Nhận 1 nếu `node_id` thuộc cây `root_id`, ngược lại 0 (thuộc caller).
+ * @return RESULT_OK khi kiểm tra xong; NOT_FOUND hoặc IO_ERROR nếu đọc cha trong DB lỗi.
+ */
 Result resource_is_descendant(int64_t node_id, int64_t root_id, int *inside) {
     *inside = 0;
     int64_t cur = node_id;
@@ -252,7 +318,14 @@ Result resource_is_descendant(int64_t node_id, int64_t root_id, int *inside) {
     return RESULT_OK;
 }
 
-/* Đổi `parent_id` của file/thư mục (cấm move root, cấm tạo chu trình cycle). */
+/**
+ * @brief Cập nhật `parent_id` của tài nguyên sang thư mục đích (cấm move root và cấm tạo chu trình).
+ *
+ * @param[in] id              ID tài nguyên cần di chuyển.
+ * @param[in] destination_id  ID thư mục cha đích.
+ * @return RESULT_OK, BAD_REQUEST (đích không phải DIR hoặc tạo cycle), FORBIDDEN (root),
+ *         NOT_FOUND, CONFLICT hoặc IO_ERROR.
+ */
 Result resource_move(int64_t id, int64_t destination_id) {
     Resource src, dst;
     Result r = resource_get(id, &src);
@@ -287,7 +360,12 @@ Result resource_move(int64_t id, int64_t destination_id) {
     return r;
 }
 
-/* Xóa file (xóa metadata + xóa file blob) hoặc xóa thư mục rỗng (còn con trả CONFLICT). */
+/**
+ * @brief Xóa một FILE (metadata + blob) hoặc một DIR rỗng (còn con trả `CONFLICT`).
+ *
+ * @param[in] id  ID tài nguyên cần xóa (không được là root).
+ * @return RESULT_OK, NOT_FOUND, FORBIDDEN (root), CONFLICT (thư mục còn con) hoặc IO_ERROR.
+ */
 Result resource_delete(int64_t id) {
     Resource res;
     Result r = resource_get(id, &res);
@@ -329,7 +407,16 @@ Result resource_delete(int64_t id) {
     return RESULT_OK;
 }
 
-/* Xóa một cây đã được caller kiểm quyền/busy: con trước cha trong một transaction. */
+/**
+ * @brief Xóa toàn bộ cây trong `tree`: xóa metadata con trước cha trong 1 transaction rồi unlink blob.
+ *
+ * Caller phải kiểm tra quyền và trạng thái bận của toàn bộ cây trước khi gọi.
+ * Nếu SQLite đã COMMIT nhưng có blob xóa lỗi, vẫn tiếp tục dọn các blob còn lại rồi trả `IO_ERROR`.
+ *
+ * @param[in] tree  Snapshot cây cha-trước-con (phần tử 0 không được là root).
+ * @return RESULT_OK nếu xóa sạch metadata và blob; FORBIDDEN nếu snapshot không hợp lệ/là root;
+ *         IO_ERROR nếu transaction lỗi (đã ROLLBACK) hoặc unlink blob thất bại sau COMMIT.
+ */
 Result resource_delete_tree(const TreeSnapshot *tree) {
     if (tree == NULL || tree->count < 1 || tree->entries[0].resource.parent_id == 0) {
         return FORBIDDEN;

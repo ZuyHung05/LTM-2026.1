@@ -4,7 +4,12 @@
 #include <string.h>
 #include <sys/socket.h>
 
-/* Kéo phần chưa gửi trong send_buf về đầu mảng và trả về số byte còn trống. */
+/**
+ * @brief Dồn phần dữ liệu chưa gửi trong `c->send_buf` về đầu mảng và trả số byte còn trống.
+ *
+ * @param[in,out] c  Kết nối client có bộ đệm gửi cần compact.
+ * @return Số byte trống khả dụng ở cuối `c->send_buf`.
+ */
 size_t stream_capacity(Client *c) {
     if (c->send_offset > 0) {
         size_t remain = c->send_len - c->send_offset;
@@ -15,7 +20,17 @@ size_t stream_capacity(Client *c) {
     return BUFFER_CAP - c->send_len;
 }
 
-/* Xếp 1 frame TLP (5 byte header + payload) vào cuối hàng đợi gửi c->send_buf. */
+/**
+ * @brief Đóng gói và xếp nguyên vẹn 1 frame TLP (5 byte header + payload) vào `c->send_buf`.
+ *
+ * Không bao giờ enqueue một phần: nếu `type`/`len` không hợp lệ hoặc không đủ chỗ sẽ giữ nguyên queue.
+ *
+ * @param[in,out] c        Kết nối client nhận frame gửi.
+ * @param[in]     type     Loại frame TLP (`REQUEST..FILE_END`).
+ * @param[in]     payload  Vùng dữ liệu cần sao chép (có thể NULL nếu `len == 0`).
+ * @param[in]     len      Số byte payload (<= `DATA_MAX` hoặc `CONTROL_MAX`).
+ * @return 0 nếu xếp thành công; -1 nếu tham số không hợp lệ hoặc thiếu bộ đệm.
+ */
 int frame_enqueue(Client *c, uint8_t type, const void *payload, uint32_t len) {
     uint32_t max_len = (type == FILE_DATA) ? DATA_MAX : CONTROL_MAX;
     if (type < REQUEST || type > FILE_END || len > max_len) {
@@ -33,7 +48,14 @@ int frame_enqueue(Client *c, uint8_t type, const void *payload, uint32_t len) {
     return 0;
 }
 
-/* Gửi tiếp dữ liệu trong send_buf ra socket non-blocking (xử lý partial send và EAGAIN). */
+/**
+ * @brief Gửi tiếp dữ liệu trong `c->send_buf` ra socket non-blocking (tối đa `DATA_MAX`/lượt).
+ *
+ * Xử lý partial send qua `c->send_offset`, thử lại khi `EINTR`, và dừng an toàn khi `EAGAIN`/`EWOULDBLOCK`.
+ *
+ * @param[in,out] c  Kết nối client cần xả hàng đợi gửi.
+ * @return 0 nếu đã gửi xong hoặc chờ lượt writable kế tiếp; -1 nếu lỗi socket thật cần đóng kết nối.
+ */
 int stream_flush(Client *c) {
     size_t budget = DATA_MAX; /* Gửi tối đa 64 KiB/lượt để chia đều cho các client khác. */
 

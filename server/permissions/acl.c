@@ -6,7 +6,12 @@
 // TODO(Hoang): temporary stub
 /* ACL tối thiểu đang chạy thật; Hoàng thay phần quản lý quyền và kiểm lại cùng contract acl_can. */
 
-/* Đổi hành động sang bit quyền: PERM_R=4, PERM_W=2, PERM_X=1. */
+/**
+ * @brief Quy đổi một hành động nghiệp vụ sang bitmask quyền yêu cầu (`PERM_R`/`PERM_W`/`PERM_X`).
+ *
+ * @param[in] action  Hành động cần kiểm tra quyền.
+ * @return Bitmask quyền cần thiết (1..7), hoặc 0 nếu hành động không hợp lệ.
+ */
 static int action_perm(Action action) {
     switch (action) {
     case ACTION_READ:
@@ -29,7 +34,14 @@ static int action_perm(Action action) {
     }
 }
 
-/* Kiểm tra quyền trực tiếp của `user` ngay tại 1 tài nguyên (Owner / PRIVATE / PUBLIC / SHARED). */
+/**
+ * @brief Kiểm tra quyền trực tiếp của `user` tại đúng một tài nguyên (Owner / PRIVATE / PUBLIC / SHARED).
+ *
+ * @param[in] user  ID người dùng cần kiểm tra.
+ * @param[in] res   Metadata của tài nguyên đích.
+ * @param[in] need  Bitmask quyền tối thiểu cần có.
+ * @return RESULT_OK nếu đủ quyền; FORBIDDEN nếu từ chối; IO_ERROR nếu truy vấn bảng `acl` lỗi.
+ */
 static Result check_one(int64_t user, const Resource *res, int need) {
     if (res->owner_id == user) {
         return RESULT_OK;
@@ -61,7 +73,18 @@ static Result check_one(int64_t user, const Resource *res, int need) {
     return ((have & need) == need) ? RESULT_OK : FORBIDDEN;
 }
 
-/* Kiểm tra `user_id` có quyền làm `action` trên `resource_id` (gồm quyền tại đích + quyền X trên các cha). */
+/**
+ * @brief Kiểm tra `user_id` có quyền thực hiện `action` trên `resource_id` hay không.
+ *
+ * Áp dụng quy tắc: RENAME/DELETE/MOVE/SHARE yêu cầu là owner; kiểm tra quyền tại tài nguyên đích
+ * rồi đi ngược chuỗi thư mục cha kiểm quyền duyệt `PERM_X` cho tới root riêng hoặc điểm mount
+ * `SHARED`/`PUBLIC` trực tiếp của người khác.
+ *
+ * @param[in] user_id      ID người dùng đang yêu cầu thao tác.
+ * @param[in] resource_id  ID tài nguyên đích.
+ * @param[in] action       Hành động cần xác minh quyền.
+ * @return RESULT_OK nếu được phép; FORBIDDEN nếu không đủ quyền; NOT_FOUND hoặc IO_ERROR khi lỗi DB.
+ */
 Result acl_can(int64_t user_id, int64_t resource_id, Action action) {
     Resource res;
     Result r = resource_get(resource_id, &res);

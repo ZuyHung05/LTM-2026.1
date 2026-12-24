@@ -2,7 +2,7 @@
 #define TREE_H
 #include "../protocol/types.h"
 
-#define TREE_MAX 1024
+#define TREE_MAX 5000
 #define TREE_DEPTH_MAX 64
 
 typedef struct {

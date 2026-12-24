@@ -843,3 +843,132 @@ class ServerTest(unittest.TestCase):
                     'SELECT action,result,detail FROM audit_logs').fetchall())
                 self.assertNotIn('password123', audit_text)
                 self.assertNotIn(payload[:16].hex(), audit_text)
+
+    def test_search_deep_path(self):
+        """SEARCH không bị TOO_LARGE khi đường dẫn vượt 1024 byte; rút gọn bằng /..."""
+        with self.connect() as c:
+            profile = self.request(c, 'REGISTER',
+                                   {'username':'deepuser','password':'password123'})['data']
+            self.assertTrue(self.request(c, 'LOGIN',
+                                         {'username':'deepuser','password':'password123'})['ok'])
+            parent = profile['root_id']
+            for i in range(5):
+                name = f'd{i}_' + 'a' * 248
+                res = self.request(c, 'MKDIR', {'parent_id':parent, 'name':name})
+                self.assertTrue(res['ok'], res)
+                parent = res['data']['id']
+            target = self.request(c, 'MKDIR', {'parent_id':parent, 'name':'tim_thay_toi'})
+            self.assertTrue(target['ok'], target)
+            found = self.request(c, 'SEARCH', {'query':'tim_thay_toi'})
+            self.assertEqual(found['code'], 'OK')
+            items = found['data']['items']
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]['id'], target['data']['id'])
+            self.assertTrue(items[0]['logical_path'].startswith('/...'))
+            self.assertTrue(items[0]['logical_path'].endswith('/tim_thay_toi'))
+
+    def test_tree_over_1024(self):
+        """Cây 1500 mục (>1024, <=5000) chạy được RENAME, COPY, MOVE, DELETE qua TCP."""
+        with self.connect() as c:
+            profile = self.request(c, 'REGISTER',
+                                   {'username':'bigtree','password':'password123'})['data']
+            self.assertTrue(self.request(c, 'LOGIN',
+                                         {'username':'bigtree','password':'password123'})['ok'])
+            src = self.request(c, 'MKDIR', {'name':'src_big'})['data']['id']
+            dest1 = self.request(c, 'MKDIR', {'name':'dest_copy'})['data']['id']
+            dest2 = self.request(c, 'MKDIR', {'name':'dest_move'})['data']['id']
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.executemany(
+                    "INSERT INTO resources(owner_id,parent_id,name,kind) VALUES(?,?,?,'DIR')",
+                    [(profile['id'], src, f'child_{i}') for i in range(1500)])
+            renamed = self.request(c, 'RENAME', {'id':src, 'name':'src_renamed'})
+            self.assertEqual(renamed['code'], 'OK')
+            copied = self.request(c, 'COPY', {'id':src, 'dest_parent_id':dest1})
+            self.assertEqual(copied['code'], 'OK')
+            moved = self.request(c, 'MOVE', {'id':src, 'dest_parent_id':dest2})
+            self.assertEqual(moved['code'], 'OK')
+            deleted_copy = self.request(c, 'DELETE', {'id':copied['data']['id']})
+            self.assertEqual(deleted_copy['code'], 'OK')
+            deleted_src = self.request(c, 'DELETE', {'id':src})
+            self.assertEqual(deleted_src['code'], 'OK')
+
+    def test_change_password_and_login_limit(self):
+        """CHANGE_PASSWORD đổi mật khẩu bền vững và chặn login sau 5 lần sai trên mỗi socket."""
+        with self.connect() as a, self.connect() as b:
+            self.assertEqual(self.request(a, 'CHANGE_PASSWORD',
+                                          {'old_password':'oldpass123','new_password':'newpass456'})['code'],
+                             'UNAUTHENTICATED')
+            self.assertTrue(self.request(a, 'REGISTER',
+                                         {'username':'pwuser','password':'oldpass123'})['ok'])
+            self.assertTrue(self.request(a, 'LOGIN',
+                                         {'username':'pwuser','password':'oldpass123'})['ok'])
+            self.assertTrue(self.request(b, 'LOGIN',
+                                         {'username':'pwuser','password':'oldpass123'})['ok'])
+            self.assertEqual(self.request(a, 'CHANGE_PASSWORD',
+                                          {'old_password':'short','new_password':'newpass456'})['code'],
+                             'BAD_REQUEST')
+            self.assertEqual(self.request(a, 'CHANGE_PASSWORD',
+                                          {'old_password':'oldpass123','new_password':'short'})['code'],
+                             'BAD_REQUEST')
+            self.assertEqual(self.request(a, 'CHANGE_PASSWORD',
+                                          {'old_password':'wrongpass1','new_password':'newpass456'})['code'],
+                             'FORBIDDEN')
+            changed = self.request(a, 'CHANGE_PASSWORD',
+                                   {'old_password':'oldpass123','new_password':'newpass456'})
+            self.assertEqual(changed['code'], 'OK')
+            self.assertEqual(changed['data'], {})
+            # Phiên khác đang đăng nhập vẫn giữ nguyên.
+            self.assertTrue(self.request(b, 'GET_PROFILE', {})['ok'])
+            self.assertTrue(self.request(a, 'LOGOUT', {})['ok'])
+            self.assertEqual(self.request(a, 'LOGIN',
+                                          {'username':'pwuser','password':'oldpass123'})['code'],
+                             'UNAUTHENTICATED')
+            self.assertTrue(self.request(a, 'LOGIN',
+                                         {'username':'pwuser','password':'newpass456'})['ok'])
+
+        # Restart server để xác nhận mật khẩu mới lưu bền vững trong SQLite.
+        self.stop()
+        self.process = subprocess.Popen([str(ROOT/'server/file_server'), str(self.port), str(self.db)],
+                                        stdout=subprocess.DEVNULL, stderr=self.stderr_file,
+                                        cwd=self.temp.name)
+        for _ in range(100):
+            try:
+                with self.connect() as ready:
+                    ready.sendall(frame())
+                    if response(ready)['ok']:
+                        break
+            except (OSError, EOFError):
+                time.sleep(.02)
+
+        with self.connect() as bad, self.connect() as other:
+            for _ in range(5):
+                self.assertEqual(self.request(bad, 'LOGIN',
+                                              {'username':'pwuser','password':'wrongpass1'})['code'],
+                                 'UNAUTHENTICATED')
+            # Lần thứ 6 trả FORBIDDEN ngay cả khi mật khẩu đúng.
+            self.assertEqual(self.request(bad, 'LOGIN',
+                                          {'username':'pwuser','password':'newpass456'})['code'],
+                             'FORBIDDEN')
+            # Socket khác vẫn đăng nhập được bình thường.
+            self.assertEqual(self.request(other, 'LOGIN',
+                                          {'username':'pwuser','password':'oldpass123'})['code'],
+                             'UNAUTHENTICATED')
+            self.assertTrue(self.request(other, 'LOGIN',
+                                         {'username':'pwuser','password':'newpass456'})['ok'])
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            rows = str(db.execute('SELECT action,result,detail FROM audit_logs').fetchall())
+            self.assertIn('CHANGE_PASSWORD', rows)
+            self.assertNotIn('oldpass123', rows)
+            self.assertNotIn('newpass456', rows)
+            self.assertNotIn('wrongpass1', rows)
+
+    def test_audit_unknown_command_sanitized(self):
+        """Lệnh lạ không được ghi nguyên văn vào audit_logs mà phải ghi UNKNOWN_COMMAND."""
+        with self.connect() as c:
+            res = self.request(c, 'matkhau123', {})
+            self.assertEqual(res['code'], 'BAD_REQUEST')
+        with closing(sqlite3.connect(self.db)) as db, db:
+            rows = db.execute('SELECT action, result FROM audit_logs').fetchall()
+        self.assertIn(('UNKNOWN_COMMAND', 'BAD_REQUEST'), rows)
+        self.assertNotIn('matkhau123', str(rows))

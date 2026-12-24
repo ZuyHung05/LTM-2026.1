@@ -3,7 +3,13 @@
 #include <sqlite3.h>
 #include <string.h>
 
-/* Biến %, _, và backslash trong tên thành ký tự thường của LIKE. */
+/**
+ * @brief Chuyển từ khóa tìm kiếm thành mẫu SQLite `LIKE` literal (escape `%`, `_`, `\`).
+ *
+ * @param[in]  query  Chuỗi cần tìm (độ dài 1..255 byte).
+ * @param[out] out    Bộ đệm 514 byte nhận mẫu `%...%` đã escape (thuộc caller).
+ * @return RESULT_OK nếu hợp lệ; BAD_REQUEST nếu độ dài ngoài 1..255.
+ */
 static Result like_pattern(const char *query, char out[514]) {
     size_t n = strlen(query);
     if (n < 1 || n > 255) return BAD_REQUEST;
@@ -18,7 +24,22 @@ static Result like_pattern(const char *query, char out[514]) {
     return RESULT_OK;
 }
 
-/* Lấy một trang candidate; cursor là ID cuối đã xét, kể cả mục không có quyền. */
+/**
+ * @brief Truy vấn một trang ứng viên cho SEARCH, LIST_SHARED hoặc LIST_PUBLIC theo cursor.
+ *
+ * Dùng kỹ thuật `LIMIT limit + 1` để biết còn trang sau; `*next_after_id` ghi ID ứng viên cuối
+ * đã xét (kể cả khi bị callback bỏ qua do ACL) hoặc 0 nếu đã quét hết.
+ *
+ * @param[in]     mode           Chế độ tìm (`SEARCH_NAME`, `SEARCH_SHARED`, `SEARCH_PUBLIC`).
+ * @param[in]     user_id        ID người dùng đang tìm (dùng cho `SEARCH_SHARED`).
+ * @param[in]     query          Từ khóa tìm kiếm (chỉ dùng khi `SEARCH_NAME`).
+ * @param[in]     after_id       Con trỏ ID bắt đầu (chỉ lấy `id > after_id`).
+ * @param[in]     limit          Số ứng viên tối đa xét trong trang (1..50).
+ * @param[in]     visit          Callback xử lý và lọc từng ứng viên.
+ * @param[in,out] context        Ngữ cảnh truyền thẳng vào `visit`.
+ * @param[out]    next_after_id  Nhận cursor cho trang tiếp theo hoặc 0 nếu hết (thuộc caller).
+ * @return RESULT_OK nếu hoàn tất trang; BAD_REQUEST nếu tham số sai; IO_ERROR hoặc mã lỗi từ `visit`.
+ */
 Result resource_search(SearchMode mode, int64_t user_id, const char *query,
                        int64_t after_id, int limit, SearchVisit visit, void *context,
                        int64_t *next_after_id) {
