@@ -1,0 +1,27 @@
+# Mỗi khi thư mục report/ thay đổi trên main, GitHub biên dịch lại report.tex.
+# Lấy PDF: tab Actions -> lần chạy mới nhất -> mục Artifacts -> report-pdf.
+name: Bien dich bao cao
+
+on:
+  push:
+    branches: [main]
+    paths: ['report/**', '.github/workflows/report.yml']
+  workflow_dispatch:   # Cho phép bấm chạy tay trong tab Actions.
+
+permissions:
+  contents: read
+
+jobs:
+  pdf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xu-cheng/latex-action@v3
+        with:
+          root_file: report.tex
+          working_directory: report
+          latexmk_use_xelatex: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report-pdf
+          path: report/report.pdf
