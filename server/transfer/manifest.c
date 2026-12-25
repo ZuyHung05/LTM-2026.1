@@ -1,10 +1,15 @@
+/*
+ * Truyền cả thư mục. Manifest là danh sách đường dẫn các mục trong thư mục, chia thành nhiều trang.
+ *
+ *   Tải lên:   MANIFEST_PAGE tạo sẵn các thư mục, trả ID nơi đặt từng file; client UPLOAD từng file.
+ *   Tải xuống: GET_MANIFEST trả danh sách đường dẫn; client tự tạo thư mục rồi DOWNLOAD từng file.
+ */
 #include "manifest.h"
 #include "../database/db.h"
 #include "../permissions/acl.h"
-#include "../protocol/json_args.h"
+#include "../protocol/command.h"
 #include "../resources/locks.h"
 #include "../resources/resource.h"
-#include "../resources/tree.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +35,10 @@ static Result find_folder(int64_t parent_id, const char *name, int64_t *id) {
     if (step == SQLITE_ROW) *id = sqlite3_column_int64(stmt, 0);
     sqlite3_finalize(stmt);
     if (step == SQLITE_ROW) return RESULT_OK;
-    return (step == SQLITE_DONE) ? NOT_FOUND : IO_ERROR;
+    if (step == SQLITE_DONE) {
+        return NOT_FOUND;
+    }
+    return IO_ERROR;
 }
 
 /**
@@ -50,7 +58,10 @@ static Result walk_path(char *path, int64_t *folder_id, char **name) {
         path = slash + 1;
     }
     *name = path;
-    return resource_valid_name(path) ? RESULT_OK : BAD_REQUEST;
+    if (resource_valid_name(path)) {
+        return RESULT_OK;
+    }
+    return BAD_REQUEST;
 }
 
 /**
@@ -63,21 +74,27 @@ static Result walk_path(char *path, int64_t *folder_id, char **name) {
  * @return RESULT_OK, BAD_REQUEST, NOT_FOUND, FORBIDDEN, CONFLICT, BUSY hoặc IO_ERROR.
  */
 static Result add_entry(Client *c, int64_t root_id, const cJSON *entry, int64_t *folder_id) {
-    const cJSON *path = cJSON_GetObjectItemCaseSensitive(entry, "path");
-    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(entry, "kind");
-    if (!cJSON_IsString(path) || !cJSON_IsString(kind) || strlen(path->valuestring) >= PATH_CAP)
+    const char *path = json_text(entry, "path");
+    const char *kind = json_text(entry, "kind");
+    if (path == NULL || kind == NULL || strlen(path) >= PATH_CAP) {
         return BAD_REQUEST;
+    }
+
+    /* 1. Đi theo đường dẫn tới thư mục cha. Phải chép ra vì walk_path() sửa chuỗi. */
     char copy[PATH_CAP];
     char *name = NULL;
-    strcpy(copy, path->valuestring);
+    strcpy(copy, path);
     *folder_id = root_id;
     Result r = walk_path(copy, folder_id, &name);
     if (r != RESULT_OK) return r;
+
+    /* 2. Cần quyền tạo ở thư mục cha. FILE thì chỉ cần trả ID thư mục cha là xong. */
     r = acl_can(c->user_id, *folder_id, ACTION_CREATE);
     if (r != RESULT_OK) return r;
-    if (strcmp(kind->valuestring, "FILE") == 0) return RESULT_OK;
-    if (strcmp(kind->valuestring, "DIR") != 0) return BAD_REQUEST;
+    if (strcmp(kind, "FILE") == 0) return RESULT_OK;
+    if (strcmp(kind, "DIR") != 0) return BAD_REQUEST;
 
+    /* 3. DIR thì tạo thư mục, giống lệnh MKDIR. */
     int slot = (int)(c - clients);
     int64_t parent_id = *folder_id;
     r = resource_reserve_name(parent_id, name, slot);
@@ -101,15 +118,15 @@ Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
     int64_t root_id = 0;
     const cJSON *entries = cJSON_GetObjectItemCaseSensitive(args, "entries");
-    if (!json_id(cJSON_GetObjectItemCaseSensitive(args, "parent_id"), &root_id) ||
-        !cJSON_IsArray(entries))
+    if (!json_id(args, "parent_id", &root_id) || !cJSON_IsArray(entries)) {
         return BAD_REQUEST;
+    }
 
     *data = cJSON_CreateObject();
     cJSON *ids = cJSON_AddArrayToObject(*data, "folder_ids");
     /* Cả trang trong một transaction: một mục lỗi thì không tạo thư mục nào của trang. */
-    if (sqlite3_exec(db_handle(), "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
-    Result r = RESULT_OK;
+    Result r = db_begin();
+    if (r != RESULT_OK) return r;
     const cJSON *entry = NULL;
     cJSON_ArrayForEach(entry, entries) {
         int64_t folder_id = 0;
@@ -117,10 +134,7 @@ Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
         if (r != RESULT_OK) break;
         cJSON_AddItemToArray(ids, cJSON_CreateNumber((double)folder_id));
     }
-    if (r == RESULT_OK && sqlite3_exec(db_handle(), "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
-        r = IO_ERROR;
-    if (r != RESULT_OK) sqlite3_exec(db_handle(), "ROLLBACK", NULL, NULL, NULL);
-    return r;
+    return db_end(r);
 }
 
 /**
@@ -134,6 +148,7 @@ Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
 static int entry_path(const TreeSnapshot *tree, int index, char out[PATH_CAP]) {
     const TreeEntry *entry = &tree->entries[index];
     out[0] = '\0';
+    /* Có cha thì dựng đường dẫn của cha trước (đệ quy), rồi nối thêm "/ten" của mình. */
     if (entry->parent_index >= 0) {
         if (!entry_path(tree, entry->parent_index, out)) return 0;
         if (strlen(out) + 1 >= PATH_CAP) return 0;
@@ -160,17 +175,24 @@ static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *
     char path[PATH_CAP];
     for (; *index < tree->count; ++*index) {
         const Resource *item = &tree->entries[*index].resource;
-        Result r = acl_can(c->user_id, item->id,
-                           item->kind == RESOURCE_DIR ? ACTION_LIST : ACTION_READ);
+        Action action = ACTION_READ;
+        if (item->kind == RESOURCE_DIR) {
+            action = ACTION_LIST;
+        }
+        Result r = acl_can(c->user_id, item->id, action);
         if (r != RESULT_OK) return r; /* Báo lỗi rõ, không âm thầm bỏ sót file. */
         if (!entry_path(tree, *index, path)) return TOO_LARGE;
         used += 2 * strlen(path) + 100; /* Ký tự " trong tên chiếm 2 byte khi ghi JSON. */
         if (used > PAGE_BYTES) return RESULT_OK;
 
+        const char *kind_str = "FILE";
+        if (item->kind == RESOURCE_DIR) {
+            kind_str = "DIR";
+        }
         cJSON *entry = cJSON_CreateObject();
         cJSON_AddNumberToObject(entry, "id", (double)item->id);
         cJSON_AddStringToObject(entry, "path", path);
-        cJSON_AddStringToObject(entry, "kind", item->kind == RESOURCE_DIR ? "DIR" : "FILE");
+        cJSON_AddStringToObject(entry, "kind", kind_str);
         cJSON_AddNumberToObject(entry, "size", (double)item->size);
         cJSON_AddItemToArray(entries, entry);
     }
@@ -188,9 +210,12 @@ static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *
 Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
     int64_t id = 0, cursor = 0;
-    if (!json_id(cJSON_GetObjectItemCaseSensitive(args, "id"), &id) ||
-        !optional_id(args, "cursor", 0, &cursor) || cursor > TREE_MAX)
+    if (!json_id(args, "id", &id) || !optional_id(args, "cursor", 0, &cursor) ||
+        cursor > TREE_MAX) {
         return BAD_REQUEST;
+    }
+
+    /* Chụp lại cả cây rồi trả từ vị trí cursor. total giúp client phát hiện cây vừa bị thay đổi. */
     TreeSnapshot *tree = malloc(sizeof(*tree));
     if (tree == NULL) return IO_ERROR;
 

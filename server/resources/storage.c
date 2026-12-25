@@ -78,7 +78,10 @@ Result storage_make_temp(char *path, size_t capacity, FILE **out) {
 Result storage_commit_temp(const char *temp_path, const char *key) {
     char dest[128];
     snprintf(dest, sizeof(dest), "storage/blobs/%s.bin", key);
-    return (rename(temp_path, dest) == 0) ? RESULT_OK : IO_ERROR;
+    if (rename(temp_path, dest) == 0) {
+        return RESULT_OK;
+    }
+    return IO_ERROR;
 }
 
 /**
@@ -95,7 +98,10 @@ Result storage_open_blob(const char *storage_key, FILE **out) {
     snprintf(path, sizeof(path), "storage/blobs/%s.bin", storage_key);
     FILE *f = fopen(path, "rb");
     if (f == NULL) {
-        return (errno == ENOENT) ? NOT_FOUND : IO_ERROR;
+        if (errno == ENOENT) {
+            return NOT_FOUND;
+        }
+        return IO_ERROR;
     }
     *out = f;
     return RESULT_OK;
@@ -113,7 +119,10 @@ Result storage_remove_blob(const char *key) {
     if (unlink(path) == 0) {
         return RESULT_OK;
     }
-    return (errno == ENOENT) ? NOT_FOUND : IO_ERROR;
+    if (errno == ENOENT) {
+        return NOT_FOUND;
+    }
+    return IO_ERROR;
 }
 
 /**
@@ -126,5 +135,8 @@ Result storage_remove_temp(const char *path) {
     if (unlink(path) == 0) {
         return RESULT_OK;
     }
-    return (errno == ENOENT) ? NOT_FOUND : IO_ERROR;
+    if (errno == ENOENT) {
+        return NOT_FOUND;
+    }
+    return IO_ERROR;
 }

@@ -9,7 +9,7 @@
 Result handle_upload_begin(Client *c, const cJSON *args, cJSON **data);
 Result handle_download_begin(Client *c, const cJSON *args, cJSON **data);
 /* Hủy lần truyền đang chạy nhưng giữ kết nối. */
-Result handle_cancel(Client *c, const cJSON *args, cJSON **data);
+Result handle_cancel(Client *c);
 
 /* Nhận một frame FILE_DATA hoặc FILE_END của upload; trả -1 nếu phải đóng kết nối. */
 int transfer_on_frame(Client *c, const Frame *f);

@@ -60,7 +60,7 @@ CLI server: `./server/file_server [port] [db_path] [schema_path]` (mặc định
 
 ## Cấu trúc
 
-- `server/`: server C (`main.c`, `io/`, `net/`, `protocol/`, `database/`, `auth/`, `resources/`, `permissions/`, `copy/`, `transfer/`, `utils/`).
+- `server/`: server C (`main.c`, `io/`, `net/`, `protocol/`, `database/`, `auth/`, `resources/`, `permissions/`, `copy/`, `transfer/`).
 - `client/`: client C dòng lệnh (`client/client.c`).
 - `web/`: cầu nối HTTP–TCP Flask (`app.py`, `tcp_client.py`) và giao diện HTML/CSS/JS (`static/`).
 - `tests/`: 7 bộ unit test C, tích hợp TCP/transfer/Web bằng Python và script đo COPY file lớn.
@@ -70,3 +70,29 @@ CLI server: `./server/file_server [port] [db_path] [schema_path]` (mặc định
 ## Tham khảo
 
 Khung socket/`select`/client/queue tham khảo dự án học tập [MaiMinhQuan/IT4062-file-sharing](https://github.com/MaiMinhQuan/IT4062-file-sharing). Giao thức TLP, SQLite, auth, ACL, transfer/manifest, client C và Web bridge được xây dựng cho nhóm 6.
+
+## Đọc code từ đâu
+
+Mỗi lệnh đi theo cùng một đường:
+
+```
+io_multiplexing.c        select() báo có dữ liệu, tách ra từng frame
+  -> command.c           command_dispatch(): đọc JSON {cmd, args}, gọi handle_xxx()
+       -> file nghiệp vụ  handle_xxx(): đọc tham số -> kiểm quyền -> SQL -> kết quả
+  -> command.c           ghi audit, xếp RESPONSE vào send_buf
+io_multiplexing.c        select() báo ghi được thì gửi đi
+```
+
+| Muốn hiểu | Mở file |
+|---|---|
+| Đăng ký, đăng nhập, mật khẩu | `server/auth/auth.c` (thuật toán băm ở `hash.c`) |
+| Xem, tạo, đổi tên, chuyển, xóa file và thư mục | `server/resources/resource.c` |
+| Tìm kiếm, mục được chia sẻ, mục công khai | `server/resources/search.c` |
+| Phân quyền | `server/permissions/acl.c` |
+| Sao chép | `server/copy/copy.c` |
+| Tải lên, tải xuống một file | `server/transfer/transfer.c` |
+| Tải lên, tải xuống cả thư mục | `server/transfer/manifest.c` |
+| `select()`, non-blocking | `server/io/io_multiplexing.c`, `server/net/client.c` |
+| Khung tin 5 byte header | `server/protocol/frame.c` |
+
+Thứ tự nên đọc lần đầu: `net/client.h` (trạng thái một kết nối) → `io/io_multiplexing.c` → `protocol/command.c` → `handle_mkdir()` trong `resources/resource.c`. Các lệnh còn lại viết theo cùng khuôn đó.

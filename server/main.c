@@ -49,16 +49,25 @@ static int parse_port(const char *text) {
  * @return 0 khi dừng sạch bởi SIGINT/SIGTERM; 1 khi tham số, socket, DB hoặc storage lỗi.
  */
 int main(int argc, char **argv) {
-    int port = (argc >= 2) ? parse_port(argv[1]) : 1234;
+    int port = 1234;
+    if (argc >= 2) {
+        port = parse_port(argv[1]);
+    }
     if (port < 0) {
         fprintf(stderr, "Port khong hop le\n");
         return 1;
     }
 
-    const char *db_path = (argc >= 3) ? argv[2] : "file_server.db";
+    const char *db_path = "file_server.db";
+    if (argc >= 3) {
+        db_path = argv[2];
+    }
     char default_schema[512];
     find_schema_path(argv[0], default_schema, sizeof(default_schema));
-    const char *schema_path = (argc >= 4) ? argv[3] : default_schema;
+    const char *schema_path = default_schema;
+    if (argc >= 4) {
+        schema_path = argv[3];
+    }
 
     /* 1. Tạo TCP socket lắng nghe (non-blocking + SO_REUSEADDR). */
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -73,6 +82,7 @@ int main(int argc, char **argv) {
         close(listen_fd);
         return 1;
     }
+    /* SO_REUSEADDR: khởi động lại server ngay được, không phải chờ cổng cũ hết TIME_WAIT. */
     if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0 ||
         set_nonblocking(listen_fd) < 0) {
         perror("listener setup");
@@ -80,6 +90,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* INADDR_ANY: nhận kết nối từ mọi card mạng. htons/htonl đổi số sang thứ tự byte của mạng. */
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -108,5 +119,8 @@ int main(int argc, char **argv) {
     int status = run_server_loop(listen_fd);
     close(listen_fd);
     db_close();
-    return (status < 0) ? 1 : 0;
+    if (status < 0) {
+        return 1;
+    }
+    return 0;
 }
