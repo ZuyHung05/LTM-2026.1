@@ -262,14 +262,12 @@ lưu bằng \code{parent\_id}. Nguồn: \code{server/database/schema.sql}.}
 \section{Xử lý truyền dòng TCP}\label{sec:giaothuc}
 \nguoithuchien{Nguyễn Duy Hưng}
 
-TCP bảo đảm các byte đến đủ và đúng thứ tự, nhưng không giữ ranh giới giữa các bản tin. Một lần
-\code{recv()} có thể trả về nửa bản tin, hoặc hai bản tin dính liền nhau. Phần này trình bày giao thức
-TLP (Type--Length--Payload) mà nhóm thiết kế để bên nhận luôn biết một bản tin bắt đầu và kết thúc ở đâu.
+TCP là dòng byte, không giữ ranh giới bản tin: một lần \code{recv()} có thể trả về nửa bản tin hoặc nhiều bản tin
+dính liền. Nhóm thiết kế giao thức TLP (Type--Length--Payload) để tách lại bản tin, và dùng chung một kết nối cho cả
+lệnh lẫn nội dung file.
 
 \subsection{Cấu trúc và phân loại bản tin}
-Mỗi bản tin (frame) gồm 5 byte header và phần nội dung (Hình~\ref{fig:frame}). \code{Length} là số byte của
-nội dung, không tính header, và được gửi theo thứ tự byte mạng (big-endian).
-
+Mỗi bản tin (frame) gồm 5 byte header và phần nội dung (Hình~\ref{fig:frame}).
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}[font=\small, o/.style={draw, minimum height=0.9cm, inner sep=0pt}]
@@ -287,8 +285,8 @@ nội dung, không tính header, và được gửi theo thứ tự byte mạng 
 \label{fig:frame}
 \end{figure}
 
-Trường \code{Type} tách bản tin điều khiển khỏi dữ liệu file (Bảng~\ref{tab:frametype}). Dữ liệu file được gửi
-nguyên dạng nhị phân, không đổi sang chữ, nên file chứa byte \code{NUL} hay ký tự xuống dòng vẫn truyền đúng.
+Bốn loại frame chia thành hai nhóm (Bảng~\ref{tab:frametype}): bản tin điều khiển dùng JSON \cite{rfc8259}, còn nội
+dung file đi nguyên dạng nhị phân.
 
 \begin{table}[H]
 \centering\small
@@ -354,15 +352,14 @@ và hai bộ đệm riêng: \code{recv\_buf} chứa các byte đã nhận nhưng
 \label{fig:luongframe}
 \end{figure}
 
-\textbf{Chiều nhận.} Các byte mới được nối vào cuối \code{recv\_buf}. Hàm \code{frame\_peek()} đọc 5 byte header để
-biết frame dài bao nhiêu. Nếu chưa đủ, server giữ nguyên các byte và chờ lần nhận sau. Nếu đủ,
-\code{command\_dispatch()} xử lý frame theo \code{Type}: lệnh JSON được chuyển tới hàm xử lý tương ứng, còn dữ liệu file
-được ghi ra đĩa. Sau đó, phần dư được dồn về đầu bộ đệm và server xét tiếp, vì phần dư có thể đã chứa sẵn frame kế tiếp.
+Ở chiều nhận, một frame chỉ được xử lý khi đã đến đủ; phần còn thiếu nằm lại trong \code{recv\_buf} chờ lần nhận sau.
+Ở chiều gửi, không hàm xử lý lệnh nào gọi \code{send()} trực tiếp: phản hồi được xếp vào \code{send\_buf}, và
+\code{send\_offset} ghi nhớ vị trí đã gửi để gửi tiếp khi \code{send()} chỉ nhận một phần.
 
 Hình~\ref{fig:tachframe} minh họa hai lệnh \code{PING}, mỗi lệnh 29 byte, đến server qua ba lần \code{recv()}.
 Ranh giới của các lần nhận không trùng với ranh giới của frame, nhưng server vẫn tách đúng hai lệnh.
 
-\begin{figure}[H]
+\begin{figure}[htbp]
 \centering
 \resizebox{\linewidth}{!}{%
 \begin{tikzpicture}[font=\chuhinh, x=0.2cm, y=1cm]
@@ -389,28 +386,32 @@ Ranh giới của các lần nhận không trùng với ranh giới của frame,
 \label{fig:tachframe}
 \end{figure}
 
-\textbf{Chiều gửi.} Hàm xử lý lệnh không gọi \code{send()} trực tiếp mà xếp cả frame vào \code{send\_buf}. Khi socket
-sẵn sàng ghi, \code{stream\_flush()} mới gửi. Nếu \code{send()} chỉ nhận một phần, server ghi nhớ vị trí đã gửi trong
-\code{send\_offset} và gửi tiếp ở lượt sau, nên không mất và không gửi lặp byte nào.
+\subsection{Các điểm nổi bật trong thiết kế}
 
-\subsection{Lý do lựa chọn giải pháp}
-\begin{itemize}
-  \item \textbf{TCP thay vì UDP.} File phải đến đủ và đúng thứ tự. Với UDP, nhóm phải tự làm lại việc đánh số,
-        xác nhận và gửi lại mà TCP đã có sẵn \cite{rfc9293}.
-  \item \textbf{Ghi độ dài ở đầu thay vì dùng ký tự kết thúc.} File nhị phân có thể chứa bất kỳ byte nào, kể cả
-        \code{\textbackslash r\textbackslash n}, nên không có ký tự nào an toàn để đánh dấu hết bản tin.
-  \item \textbf{JSON cho lệnh, nhị phân cho dữ liệu file.} JSON dễ đọc, dễ thêm tham số \cite{rfc8259}. Dữ liệu file thì
-        gửi thẳng, vì nếu đặt trong JSON phải mã hóa Base64, làm dung lượng tăng khoảng một phần ba.
-  \item \textbf{Giới hạn kích thước frame.} Bộ đệm 128 KiB luôn chứa được frame lớn nhất (65\,541 byte), và một client
-        không thể buộc server cấp phát bộ nhớ tùy ý bằng cách gửi \code{Length} rất lớn.
-  \item \textbf{Mã hóa header bằng tay thay vì gửi thẳng một \code{struct}.} Trình biên dịch có thể chèn byte đệm vào
-        \code{struct}, và thứ tự byte khác nhau giữa các máy.
-\end{itemize}
+\textbf{Tách frame tại chỗ, không sao chép nội dung.} \code{frame\_peek()} không cấp phát bộ nhớ và không chép payload
+ra vùng khác, mà trả về con trỏ tới ngay vị trí của nó trong \code{recv\_buf}. Khúc dữ liệu 64 KiB vì vậy được ghi ra đĩa
+và tính SHA-256 thẳng từ bộ đệm nhận. Đổi lại, thứ tự là bắt buộc: xử lý xong frame rồi mới được gọi \code{memmove()},
+nếu không con trỏ sẽ trỏ vào dữ liệu của frame sau.
 
-\subsection{Xử lý bản tin lỗi}
-Server phân biệt hai trường hợp. Nếu vẫn biết frame kế tiếp bắt đầu ở đâu, server trả mã lỗi và giữ kết nối để client
-tiếp tục làm việc. Nếu không còn xác định được ranh giới, mọi byte phía sau đều không đáng tin nên server đóng kết nối
-(Bảng~\ref{tab:frameloi}).
+\textbf{Lệnh và dữ liệu file đi chung một kết nối.} Server phân biệt hai loại bằng \code{Type}, không cần dò nội dung, nên
+file chứa byte bất kỳ vẫn truyền đúng. Nhờ dữ liệu được chia thành từng frame, client có thể gửi lệnh \code{CANCEL} xen
+giữa hai khúc để hủy upload mà không phải ngắt kết nối và đăng nhập lại.
+
+\textbf{Bộ nhớ không phụ thuộc kích thước file.} Mỗi client có đúng hai bộ đệm 128 KiB, nên 30 client chỉ cần 7{,}5 MiB
+bộ đệm, dù file lớn đến đâu. Con số 128 KiB được chọn để luôn chứa trọn frame lớn nhất (65\,541 byte); nhỏ hơn mức đó,
+frame sẽ không bao giờ đến đủ và kết nối bị treo. \code{Length} vượt giới hạn bị từ chối ngay khi đọc header, nên client
+không thể ép server cấp phát thêm bộ nhớ.
+
+\textbf{Tự hãm client gửi lệnh mà không đọc phản hồi.} Nếu cứ xử lý lệnh của client này, phản hồi sẽ dồn lại không giới
+hạn. Server đặt quy tắc: chỉ lấy một frame ra xử lý khi \code{send\_buf} còn chỗ cho phản hồi lớn nhất (16 KiB). Khi
+thiếu chỗ, server ngừng đọc riêng socket đó; bộ đệm TCP đầy dần và cơ chế điều khiển luồng của TCP \cite{rfc9293} buộc
+client dừng gửi. Các client khác không bị ảnh hưởng, và không phản hồi nào bị bỏ vì hết chỗ.
+
+\textbf{Lỗi không làm lệch dòng byte.} Khi upload, client gửi liên tục, không chờ xác nhận từng khúc. Nếu gặp lỗi giữa chừng,
+các khúc sau vẫn đang trên đường tới. Server ghi nhớ lỗi đầu tiên, đọc bỏ các khúc còn lại và chỉ trả một phản hồi khi
+nhận \code{FILE\_END}, nên hai bên vẫn khớp nhau và kết nối dùng tiếp được. Nguyên tắc chung là: còn xác định
+được frame kế tiếp thì báo lỗi và giữ kết nối, không còn xác định được hoặc
+client làm sai vai trò thì đóng (Bảng~\ref{tab:frameloi}).
 
 \begin{table}[H]
 \centering\small
@@ -421,9 +422,31 @@ tiếp tục làm việc. Nếu không còn xác định được ranh giới, m
 \midrule
 JSON sai hoặc lệnh không có & Trả \code{BAD\_REQUEST} & Giữ \\
 Gửi dữ liệu file khi chưa bắt đầu upload & Trả \code{INVALID\_STATE} & Giữ \\
+Gửi quá kích thước đã khai báo & Bỏ phần thừa, trả \code{INTEGRITY\_ERROR} ở cuối & Giữ \\
 \code{Type} ngoài 1--4, hoặc \code{Length} vượt giới hạn & Không đọc tiếp & Đóng \\
-Client gửi frame \code{RESPONSE} & Không đọc tiếp, vì chỉ server được gửi loại này & Đóng \\
-Client ngắt giữa frame & Bỏ phần đang nhận dở, dọn khóa và file tạm & Đóng \\
+Client gửi frame \code{RESPONSE} & Không đọc tiếp, vì client làm sai vai trò & Đóng \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Kết quả kiểm chứng}
+Các điểm trên được kiểm tra bằng một client thử nghiệm gửi trực tiếp từng byte của giao thức (Bảng~\ref{tab:kiemchungframe}).
+Phép đo chạy trên một máy macOS, client và server cùng máy, nên không tính độ trễ mạng.
+
+\begin{table}[H]
+\centering\small
+\caption{Kết quả kiểm chứng phần xử lý dòng TCP}\label{tab:kiemchungframe}
+\begin{tabularx}{\linewidth}{@{}YY@{}}
+\toprule
+\textbf{Phép thử} & \textbf{Kết quả} \\
+\midrule
+Gửi ba lệnh, mỗi lần chỉ gửi 1 byte & Nhận đủ ba phản hồi đúng \\
+Gửi lệnh liên tục, không đọc phản hồi & Client bị chặn sau khoảng 1{,}8 MB (62\,016 lệnh); server dùng 2{,}7 MB RAM \\
+Client khác gửi 2\,000 lệnh \code{PING} trong lúc đó & Trung vị 0{,}04 ms, chậm nhất 0{,}28 ms \\
+Client bị chặn đọc trở lại & Nhận đủ 62\,016 phản hồi \\
+Khai báo file 1 MiB nhưng gửi 4 MiB & Đúng một phản hồi lỗi, lệnh tiếp theo vẫn chạy \\
+Gửi \code{CANCEL} giữa lúc upload & Hủy thành công, lệnh tiếp theo vẫn chạy \\
+Upload rồi download file 1 GiB & Nội dung khớp SHA-256; server dùng tối đa 6{,}7 MB RAM \\
 \bottomrule
 \end{tabularx}
 \end{table}
