@@ -18,3 +18,15 @@ storage/
 /REPORT_HUNG_DAYS5_10.md
 /docs/*
 !/docs/protocol.md
+# Bài mẫu của nhóm khác, chỉ để tham khảo trên máy.
+/report/LTM_PRJ.pdf
+# File phụ khi biên dịch LaTeX.
+/report/*.aux
+/report/*.log
+/report/*.toc
+/report/*.lof
+/report/*.lot
+/report/*.out
+/report/*.fls
+/report/*.fdb_latexmk
+/report/*.xdv

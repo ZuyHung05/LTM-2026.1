@@ -1,0 +1,614 @@
+% BÁO CÁO BÀI TẬP LỚN LẬP TRÌNH MẠNG - FILE SERVER - NHÓM 6
+%
+% Biên dịch: dùng XeLaTeX, chạy 2 lần để mục lục đúng số trang.
+%   Overleaf: Menu -> Compiler -> XeLaTeX.
+%   Trên máy: xelatex report.tex
+%
+% Cách viết tiếp:
+%   - Mỗi mục chưa viết có một khung \goiy{...}. Viết xong mục nào thì xóa khung đó.
+%   - \todo{...} là thông tin còn thiếu, in màu đỏ. Tìm "\todo" để biết còn thiếu gì.
+%   - Muốn in bản sạch, ẩn mọi khung gợi ý: đổi \goiytrue thành \goiyfalse bên dưới.
+
+\documentclass[12pt,a4paper]{report}
+\usepackage[fontsize=13pt]{fontsize}   % Lớp report chỉ có 10, 11, 12pt nên đặt 13pt ở đây.
+
+% ===== Chữ và trang =====
+\usepackage{fontspec}
+\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold,
+  ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setmonofont{lmmono10-regular}[Extension=.otf, Scale=0.92, BoldFont=lmmonolt10-bold,
+  ItalicFont=lmmono10-italic]
+\usepackage[left=3cm,right=2cm,top=2.5cm,bottom=2.5cm]{geometry}
+\usepackage{setspace}
+\onehalfspacing
+\usepackage{indentfirst}
+\setlength{\parindent}{1cm}
+\setlength{\parskip}{4pt}
+\hyphenpenalty=10000       % Tiếng Việt không ngắt từ bằng dấu gạch nối.
+\exhyphenpenalty=10000
+\emergencystretch=3em
+
+% ===== Hình, bảng, danh sách, mã nguồn =====
+\usepackage{xcolor}
+\usepackage{graphicx}
+\graphicspath{{images/}}
+\usepackage{booktabs,tabularx,longtable,array}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\usepackage{enumitem}
+\setlist{topsep=2pt,itemsep=2pt,parsep=0pt}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,labelsep=period}
+\captionsetup[table]{position=top}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+\usepackage{float}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small, breaklines=true, columns=fullflexible, keepspaces=true,
+  frame=lines, language=C, showstringspaces=false, inputencoding=utf8, extendedchars=true}
+
+% ===== Tên gọi tiếng Việt =====
+\renewcommand{\contentsname}{MỤC LỤC}
+\renewcommand{\listfigurename}{DANH MỤC HÌNH ẢNH}
+\renewcommand{\listtablename}{DANH MỤC BẢNG}
+\renewcommand{\bibname}{TÀI LIỆU THAM KHẢO}
+\renewcommand{\figurename}{Hình}
+\renewcommand{\tablename}{Bảng}
+\renewcommand{\lstlistingname}{Mã nguồn}
+
+% ===== Tiêu đề chương, mục =====
+\usepackage{titlesec}
+\titleformat{\chapter}[display]{\normalfont\large\bfseries\centering}{CHƯƠNG \thechapter}{6pt}{}
+\titleformat{name=\chapter,numberless}{\normalfont\large\bfseries\centering}{}{0pt}{}
+\titlespacing*{\chapter}{0pt}{0pt}{18pt}
+\titleformat{\section}{\normalfont\normalsize\bfseries}{\thesection.}{0.6em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection.}{0.6em}{}
+\setcounter{secnumdepth}{2}
+\setcounter{tocdepth}{2}
+
+% ===== Mục lục, danh mục hình và bảng =====
+\usepackage{titletoc}
+\titlecontents{chapter}[0pt]{\addvspace{6pt}\bfseries}{CHƯƠNG \thecontentslabel.\quad}{}
+  {\titlerule*[0.7pc]{.}\contentspage}
+\titlecontents{section}[2.6em]{}{\contentslabel[\thecontentslabel.]{2em}}{}{\titlerule*[0.7pc]{.}\contentspage}
+\titlecontents{subsection}[5.4em]{}{\contentslabel[\thecontentslabel.]{2.8em}}{}{\titlerule*[0.7pc]{.}\contentspage}
+\titlecontents{figure}[4.6em]{}{\contentslabel[Hình \thecontentslabel.]{4.6em}}{}
+  {\titlerule*[0.7pc]{.}\contentspage}
+\titlecontents{table}[4.6em]{}{\contentslabel[Bảng \thecontentslabel.]{4.6em}}{}
+  {\titlerule*[0.7pc]{.}\contentspage}
+
+% ===== Đầu trang, cuối trang =====
+\usepackage{fancyhdr}
+\setlength{\headheight}{17pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[R]{\small\leftmark}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\chaptermark}[1]{\markboth{Chương \thechapter. #1}{}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\small\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+% hyperref nạp gần cuối để liên kết trong PDF hoạt động đúng.
+\usepackage[hidelinks,unicode]{hyperref}
+\hypersetup{pdftitle={File Server - Báo cáo bài tập lớn Lập trình mạng}, pdfsubject={Lập trình mạng}}
+
+% ===== Lệnh riêng của báo cáo =====
+\definecolor{xanh}{HTML}{1F3864}
+\newcommand{\todo}[1]{\textcolor{red!75!black}{\textbf{[TODO: #1]}}}
+\newcommand{\nguoithuchien}[1]{\noindent\textcolor{xanh}{\textbf{Người thực hiện:}} #1\par}
+\newcommand{\code}[1]{\texttt{#1}}
+% Chương không đánh số nhưng vẫn có trong mục lục (tài liệu tham khảo, danh mục...).
+\newcommand{\chuongphu}[1]{\chapter*{#1}\markboth{#1}{}\addcontentsline{toc}{chapter}{#1}}
+
+\newif\ifgoiy
+\goiytrue                  % Đổi thành \goiyfalse để ẩn các khung gợi ý.
+\newcommand{\goiy}[1]{\ifgoiy\par\smallskip\noindent
+  \fcolorbox{gray!60}{gray!10}{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{%
+  \small\setlength{\parindent}{0pt}\textbf{Cần viết:} #1}}\par\smallskip\fi}
+
+% Sáu ý giảng viên hỏi khi vấn đáp. Mỗi phần của Hưng viết đủ sáu ý, theo mẫu ở Mục 3.1.
+\newcommand{\sauy}{\goiy{đủ sáu ý vấn đáp: (1) luồng xử lý; (2) phối hợp giữa các thành phần; (3) lý do chọn giải pháp;
+(4) xử lý ngoại lệ; (5) khó khăn và cách giải quyết; (6) kiến thức môn học đã vận dụng.}}
+
+\begin{document}
+
+% ======================================================================
+%                                TRANG BÌA
+% ======================================================================
+\pagenumbering{Alph}       % Để số trang bìa không trùng với trang 1 trong liên kết PDF.
+\begin{titlepage}
+\begin{center}
+  {\large\bfseries ĐẠI HỌC BÁCH KHOA HÀ NỘI\par}
+  {\bfseries TRƯỜNG CÔNG NGHỆ THÔNG TIN VÀ TRUYỀN THÔNG\par}
+  \vspace{1cm}
+  \includegraphics[height=5cm]{logo-hust.png}\par
+  \vspace{1cm}
+  {\Large\bfseries BÁO CÁO BÀI TẬP LỚN\par}
+  {\large\bfseries LẬP TRÌNH MẠNG\par}
+  \vspace{0.8cm}
+  {\LARGE\bfseries FILE SERVER\par}
+  \vspace{0.2cm}
+  {\bfseries Hệ thống lưu trữ và chia sẻ file\\ theo mô hình Client--Server trên TCP\par}
+  \vspace{1.2cm}
+  \renewcommand{\arraystretch}{1.4}
+  \begin{tabular}{@{}lll@{}}
+    Sinh viên thực hiện:  & \textbf{Nguyễn Duy Hưng} & \textbf{MSSV: 20235741} \\
+                          & \textbf{Đỗ Khắc Hoàng}   & \textbf{MSSV: 20235721} \\
+    Nhóm:                 & \textbf{6} & \\
+    Mã lớp:               & \todo{mã lớp} & \\
+    Giảng viên hướng dẫn: & \todo{tên giảng viên} & \\
+  \end{tabular}
+  \vfill
+  Hà Nội, tháng 12 năm 2026
+\end{center}
+\end{titlepage}
+
+\pagenumbering{roman}
+
+% ======================================================================
+%                         BẢNG PHÂN CÔNG CÔNG VIỆC
+% ======================================================================
+\chuongphu{BẢNG PHÂN CÔNG CÔNG VIỆC}
+\renewcommand{\thetable}{\arabic{table}}   % Bảng này nằm trước Chương 1 nên chỉ mang số 1.
+
+Bảng~\ref{tab:phancong} liệt kê phần việc của từng thành viên theo danh sách tính năng đã đăng ký,
+kèm số điểm và mục trình bày trong báo cáo. Đầu mỗi mục cũng có dòng \emph{Người thực hiện}.
+
+\begin{table}[H]
+\centering\small
+\caption{Phân công công việc và mục trình bày tương ứng}\label{tab:phancong}
+\begin{tabularx}{\linewidth}{@{}Ycl@{}}
+\toprule
+\textbf{Công việc} & \textbf{Điểm} & \textbf{Mục trong báo cáo} \\
+\midrule
+\textcolor{xanh}{\textbf{Nguyễn Duy Hưng}} & & \\
+Xử lý truyền dòng TCP & 1 & Mục \ref{sec:giaothuc} \\
+Cài đặt cơ chế vào/ra socket trên server & 2 & Mục \ref{sec:socketserver} \\
+Đăng ký và quản lý tài khoản & 1 & Mục \ref{sec:dangky} và \ref{sec:hoso} \\
+Đăng nhập và quản lý phiên & 1 & Mục \ref{sec:phien} \\
+Thao tác với file: đổi tên, xóa, sao chép, di chuyển & 2 & Mục \ref{sec:thaotacfile} và \ref{sec:tranhchap} \\
+Thao tác với thư mục: tạo, đổi tên, xóa, sao chép, di chuyển & 2 & Mục \ref{sec:thaotacthumuc} \\
+Tìm kiếm file và lựa chọn tải xuống & 3 & Mục \ref{sec:timkiem} \\
+Ghi log hoạt động & 1 & Mục \ref{sec:nhatky} \\
+\midrule
+\textbf{Tổng} & \textbf{13} & \\
+\midrule
+\textcolor{xanh}{\textbf{Đỗ Khắc Hoàng}} & & \\
+Upload/download file & 2 & Mục \ref{sec:truyenfile} \\
+Xử lý file với kích thước lớn & 2 & Mục \ref{sec:filelon} \\
+Upload và download cả một thư mục & 2 & Mục \ref{sec:truyenthumuc} \\
+Tính năng phân quyền người dùng & 3--7 & Mục \ref{sec:phanquyen} \\
+Giao diện đồ họa & 2 & Mục \ref{sec:giaodien} \\
+\midrule
+\textbf{Tổng} & \textbf{11--15} & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\clearpage
+\tableofcontents
+\clearpage
+\phantomsection\addcontentsline{toc}{chapter}{DANH MỤC HÌNH ẢNH}
+\listoffigures
+\clearpage
+\phantomsection\addcontentsline{toc}{chapter}{DANH MỤC BẢNG}
+\listoftables
+\clearpage
+
+\pagenumbering{arabic}
+\renewcommand{\thetable}{\thechapter.\arabic{table}}
+
+% ======================================================================
+\chapter{TỔNG QUAN ĐỀ TÀI}
+% ======================================================================
+
+\section{Giới thiệu đề tài}
+\goiy{File Server là gì, giải quyết nhu cầu nào. Vì sao đề tài hợp với môn Lập trình mạng. Các khó khăn
+về mạng cần xử lý (TCP là dòng byte, nhiều client cùng lúc, file rất lớn, tranh chấp khi đang tải).
+Kết thúc bằng danh sách mục tiêu kỹ thuật; Chương 6 sẽ đối chiếu lại đúng danh sách này.}
+
+\section{Mô tả ứng dụng}
+\goiy{Người dùng làm được gì từ đầu tới cuối: đăng ký, tạo thư mục, tải file lên, chia sẻ, người khác tìm
+và tải về. Giải thích ba chế độ Private, Shared, Public. Nêu hai cách dùng: dòng lệnh và web.}
+
+\section{Các chức năng chính}
+\goiy{Một bảng hai cột: nhóm chức năng và nội dung. Lấy từ mục ``Tính năng đã có'' trong \code{README.md}.}
+
+\section{Công nghệ và môi trường phát triển}
+\goiy{Bảng công nghệ và lý do chọn: C11, \code{select()}, SQLite, cJSON, OpenSSL, Flask, HTML/CSS/JavaScript,
+Make, unittest. Ghi rõ commit mà báo cáo mô tả.}
+
+\section{Phân công công việc}
+\goiy{Một đoạn ngắn nêu cách chia việc giữa hai thành viên, dẫn tới Bảng~\ref{tab:phancong}.}
+
+% ======================================================================
+\chapter{KIẾN TRÚC TỔNG THỂ HỆ THỐNG}
+% ======================================================================
+
+\section{Mô hình kiến trúc Client--Server}
+\goiy{Hình kiến trúc: client dòng lệnh nối TCP thẳng tới server; trình duyệt đi qua cầu nối Flask bằng HTTP,
+Flask nối TCP tới server. Giải thích vì sao web cần cầu nối còn dòng lệnh thì không.}
+
+\section{Kiến trúc phía Server}
+\subsection{Các module}
+\goiy{Hình các module trong \code{server/} và một câu cho mỗi module: \code{io}, \code{net}, \code{protocol},
+\code{auth}, \code{resources}, \code{permissions}, \code{copy}, \code{transfer}, \code{database}.}
+
+\subsection{Mô hình dữ liệu}
+\goiy{Lược đồ bốn bảng \code{users}, \code{resources}, \code{acl}, \code{audit\_logs}. Giải thích cây thư mục
+lưu bằng \code{parent\_id}. Nguồn: \code{server/database/schema.sql}.}
+
+\subsection{Lưu trữ nội dung file}
+\goiy{Tách thông tin mô tả (SQLite) khỏi nội dung file (trên đĩa). Lợi ích: đổi tên và di chuyển không phải
+đụng tới nội dung. Nguồn: \code{server/resources/storage.c}.}
+
+\section{Kiến trúc phía Client}
+\subsection{Client dòng lệnh}
+\goiy{Cấu trúc \code{client/client.c}: đọc lệnh, tạo request, chờ response, truyền file.}
+
+\subsection{Giao diện Web và cầu nối HTTP--TCP}
+\goiy{Vai trò của \code{web/app.py} và \code{web/tcp\_client.py}. Mỗi phiên web giữ 3 kết nối TCP:
+1 cho lệnh, 2 cho truyền file.}
+
+\section{Luồng hoạt động tổng thể}
+\goiy{Đường đi chung của một lệnh từ client tới server và trở lại. Có thể dựa trên ảnh
+\code{picture/00-tong-quan-duong-di-cua-mot-lenh.png}.}
+
+\section{Tổ chức mã nguồn}
+\goiy{Bảng thư mục, nội dung, ngôn ngữ và số dòng code tại commit của báo cáo.}
+
+% ======================================================================
+\chapter{THIẾT KẾ VÀ CÀI ĐẶT HỆ THỐNG GIAO TIẾP MẠNG}
+% ======================================================================
+
+\section{Xử lý truyền dòng TCP}\label{sec:giaothuc}
+\nguoithuchien{Nguyễn Duy Hưng}
+
+TCP bảo đảm các byte đến đủ và đúng thứ tự, nhưng không giữ ranh giới giữa các bản tin. Một lần
+\code{recv()} có thể trả về nửa bản tin, hoặc hai bản tin dính liền nhau. Phần này trình bày giao thức
+TLP (Type--Length--Payload) mà nhóm thiết kế để bên nhận luôn biết một bản tin bắt đầu và kết thúc ở đâu.
+
+\subsection{Cấu trúc và phân loại bản tin}
+Mỗi bản tin (frame) gồm 5 byte header và phần nội dung (Hình~\ref{fig:frame}). \code{Length} là số byte của
+nội dung, không tính header, và được gửi theo thứ tự byte mạng (big-endian).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small, o/.style={draw, minimum height=0.9cm, inner sep=0pt}]
+  \node[o, fill=yellow!35, minimum width=2.2cm] (t) {\code{Type}};
+  \node[o, fill=blue!12, minimum width=4.4cm, anchor=west] (l) at (t.east) {\code{Length}};
+  \node[o, fill=gray!12, minimum width=6.6cm, anchor=west] (p) at (l.east) {\code{Payload}};
+  \node[above=1pt of t] {1 byte};
+  \node[above=1pt of l] {4 byte, big-endian};
+  \node[above=1pt of p] {đúng \code{Length} byte};
+  \node[below=1pt of t] {\code{01}};
+  \node[below=1pt of l] {\code{00 00 00 18}};
+  \node[below=1pt of p] {\code{\{"cmd":"PING","args":\{\}\}}};
+\end{tikzpicture}
+\caption{Cấu trúc frame TLP và các byte thật của lệnh \code{PING}: nội dung dài 24 byte (\code{0x18}), cả frame 29 byte}
+\label{fig:frame}
+\end{figure}
+
+Trường \code{Type} tách bản tin điều khiển khỏi dữ liệu file (Bảng~\ref{tab:frametype}). Dữ liệu file được gửi
+nguyên dạng nhị phân, không đổi sang chữ, nên file chứa byte \code{NUL} hay ký tự xuống dòng vẫn truyền đúng.
+
+\begin{table}[H]
+\centering\small
+\caption{Bốn loại frame của giao thức}\label{tab:frametype}
+\begin{tabularx}{\linewidth}{@{}clYr@{}}
+\toprule
+\textbf{Type} & \textbf{Tên} & \textbf{Nội dung} & \textbf{Tối đa} \\
+\midrule
+1 & \code{REQUEST} & Lệnh của client, dạng JSON \code{\{cmd, args\}} & 16\,384 byte \\
+2 & \code{RESPONSE} & Phản hồi của server, dạng JSON \code{\{ok, code, ...\}} & 16\,384 byte \\
+3 & \code{FILE\_DATA} & Một khúc dữ liệu file, dạng nhị phân & 65\,536 byte \\
+4 & \code{FILE\_END} & Báo hết file, kèm kích thước và mã SHA-256 & 16\,384 byte \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Luồng xử lý}
+\textbf{Chiều nhận.} Mỗi client có một bộ đệm \code{recv\_buf} dài 128 KiB. Server xử lý theo các bước:
+\begin{enumerate}
+  \item \code{receive\_data()} gọi \code{recv()}, nối các byte mới vào cuối \code{recv\_buf} và tăng \code{recv\_len}.
+  \item \code{frame\_peek()} xem đầu bộ đệm. Chưa đủ 5 byte header, hoặc chưa đủ \code{Length} byte nội dung, thì
+        trả \code{FRAME\_INCOMPLETE}: các byte được giữ lại để chờ lần nhận sau.
+  \item Khi đã đủ (\code{FRAME\_READY}), \code{command\_dispatch()} xử lý frame đó.
+  \item \code{memmove()} kéo phần còn dư về đầu bộ đệm, rồi quay lại bước 2, vì phần dư có thể đã chứa sẵn frame kế tiếp.
+\end{enumerate}
+
+Bảng~\ref{tab:split} minh họa hai lệnh \code{PING} (tổng 58 byte) đến server qua ba lần \code{recv()}.
+
+\begin{table}[H]
+\centering\small
+\caption{Tách hai frame 29 byte từ ba lần nhận}\label{tab:split}
+\begin{tabularx}{\linewidth}{@{}cccYc@{}}
+\toprule
+\textbf{Lần} & \textbf{Nhận} & \textbf{Trong bộ đệm} & \textbf{Kết quả của \code{frame\_peek()}} & \textbf{Còn dư} \\
+\midrule
+1 & 3 byte & 3 byte & Chưa đủ header, chờ tiếp & 3 byte \\
+2 & 40 byte & 43 byte & Đủ frame 1, lấy ra 29 byte; frame 2 chưa đủ & 14 byte \\
+3 & 15 byte & 29 byte & Đủ frame 2, lấy ra 29 byte & 0 byte \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Chiều gửi.} Hàm xử lý lệnh không gọi \code{send()} trực tiếp. \code{frame\_enqueue()} xếp cả frame vào
+\code{send\_buf}; khi \code{select()} báo socket ghi được, \code{stream\_flush()} mới gửi. Nếu \code{send()} chỉ nhận
+một phần, \code{send\_offset} tăng đúng số byte đã nhận và lượt sau gửi tiếp từ vị trí đó.
+
+\subsection{Phối hợp giữa các thành phần}
+\begin{table}[H]
+\centering\small
+\caption{Các hàm tham gia xử lý một frame}\label{tab:frameham}
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+\textbf{Tệp} & \textbf{Hàm} & \textbf{Vai trò} \\
+\midrule
+\code{io/io\_multiplexing.c} & \code{receive\_data()} & Nhận byte từ socket vào \code{recv\_buf} \\
+\code{io/io\_multiplexing.c} & \code{dispatch\_buffer()} & Lặp: tách frame, giao xử lý, bỏ frame đã xong \\
+\code{protocol/frame.c} & \code{frame\_peek()} & Kiểm tra header, cho biết đã đủ frame chưa \\
+\code{protocol/command.c} & \code{command\_dispatch()} & Phân loại: JSON thì chạy lệnh, dữ liệu file thì chuyển cho phần upload \\
+\code{net/client.c} & \code{frame\_enqueue()} & Đóng gói phản hồi vào \code{send\_buf} \\
+\code{net/client.c} & \code{stream\_flush()} & Gửi dần \code{send\_buf} ra socket \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\code{frame\_peek()} chỉ làm việc trên bộ đệm, không biết tới socket hay lệnh, nên có thể kiểm thử riêng.
+Client dòng lệnh dùng chung tệp \code{frame.c} với server. Cầu nối Web viết bằng Python tuân theo cùng định dạng
+frame trong \code{web/tcp\_client.py}.
+
+\subsection{Lý do lựa chọn giải pháp}
+\begin{itemize}
+  \item \textbf{TCP thay vì UDP.} File phải đến đủ và đúng thứ tự. Với UDP, nhóm phải tự làm lại việc đánh số,
+        xác nhận và gửi lại mà TCP đã có sẵn \cite{rfc9293}.
+  \item \textbf{Ghi độ dài ở đầu thay vì dùng ký tự kết thúc.} File nhị phân có thể chứa bất kỳ byte nào, kể cả
+        \code{\textbackslash r\textbackslash n}, nên không có ký tự nào an toàn để đánh dấu hết bản tin.
+  \item \textbf{JSON cho lệnh, nhị phân cho dữ liệu file.} JSON dễ đọc, dễ thêm tham số \cite{rfc8259}. Dữ liệu file thì
+        gửi thẳng, vì nếu đặt trong JSON phải mã hóa Base64, làm dung lượng tăng khoảng một phần ba.
+  \item \textbf{Giới hạn kích thước frame.} Bộ đệm 128 KiB luôn chứa được frame lớn nhất (65\,541 byte), và một client
+        không thể buộc server cấp phát bộ nhớ tùy ý bằng cách gửi \code{Length} rất lớn.
+  \item \textbf{Mã hóa header bằng tay thay vì gửi thẳng một \code{struct}.} Trình biên dịch có thể chèn byte đệm vào
+        \code{struct}, và thứ tự byte khác nhau giữa các máy.
+\end{itemize}
+
+\subsection{Xử lý ngoại lệ}
+Nguyên tắc: còn xác định được ranh giới frame thì giữ kết nối và trả mã lỗi; không còn xác định được thì đóng kết nối.
+
+\begin{table}[H]
+\centering\small
+\caption{Các tình huống ngoại lệ khi truyền nhận frame}\label{tab:frameloi}
+\begin{tabularx}{\linewidth}{@{}YYl@{}}
+\toprule
+\textbf{Tình huống} & \textbf{Server xử lý} & \textbf{Kết nối} \\
+\midrule
+Mới nhận được một phần frame & Giữ trong \code{recv\_buf}, chờ nhận tiếp & Giữ \\
+JSON sai hoặc lệnh không có & Trả \code{BAD\_REQUEST} & Giữ \\
+Gửi dữ liệu file khi chưa bắt đầu upload & Trả \code{INVALID\_STATE} & Giữ \\
+\code{Type} ngoài 1--4, hoặc \code{Length} vượt giới hạn & Không thể tin các byte phía sau & Đóng \\
+Client gửi frame \code{RESPONSE} & Sai vai trò trong giao thức & Đóng \\
+\code{send()} hoặc \code{recv()} báo \code{EAGAIN} & Chờ lượt \code{select()} sau & Giữ \\
+\code{send()} hoặc \code{recv()} báo \code{EINTR} & Thử lại & Giữ \\
+Client ngắt giữa frame & Dọn bộ đệm, khóa và file tạm của client đó & Đóng \\
+Client nhận quá chậm, \code{send\_buf} gần đầy & Tạm ngừng đọc lệnh mới của client đó & Giữ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Khó khăn và cách giải quyết}
+\begin{itemize}
+  \item \textbf{Frame đã nằm trong bộ đệm nhưng không được xử lý.} Mỗi lượt server chỉ xử lý tối đa 16 frame của một
+        client để chia đều cho các client khác. Nếu client gửi dồn nhiều hơn, frame thứ 17 đã ở trong RAM, trong khi
+        \code{select()} chỉ báo khi có byte \emph{mới} từ mạng. Cách giải quyết: \code{has\_pending\_work()} kiểm tra
+        bộ đệm; còn frame đủ thì gọi \code{select()} với thời gian chờ bằng 0.
+  \item \textbf{Con trỏ nội dung bị ghi đè.} Để tránh sao chép, \code{Frame.payload} trỏ thẳng vào \code{recv\_buf}.
+        Nếu dồn bộ đệm trước khi xử lý lệnh, nội dung sẽ bị frame sau ghi đè. Cách giải quyết: luôn xử lý lệnh xong
+        rồi mới gọi \code{memmove()}.
+  \item \textbf{Frame nhỏ bị gửi trễ.} Thuật toán Nagle của TCP có thể giữ gói nhỏ lại để gom, làm việc truyền nhiều
+        file nhỏ chậm rõ rệt. Cách giải quyết: bật \code{TCP\_NODELAY} cho mỗi kết nối. Trong lần thử của nhóm, bộ kiểm thử
+        có 150 file nhỏ giảm từ 16 giây xuống 3 giây.
+\end{itemize}
+
+\subsection{Kiến thức môn học đã vận dụng}
+\begin{itemize}
+  \item TCP là dòng byte và cách chia bản tin bằng độ dài đặt ở đầu (length prefixing).
+  \item Thứ tự byte mạng: \code{htonl()} khi gửi, \code{ntohl()} khi nhận.
+  \item Gửi và nhận từng phần: luôn dùng giá trị trả về của \code{send()} và \code{recv()}.
+  \item Socket non-blocking, các mã \code{EAGAIN}, \code{EWOULDBLOCK}, \code{EINTR}, và ghép kênh bằng \code{select()} \cite{unp}.
+\end{itemize}
+
+\textbf{Kiểm chứng.} \code{tests/test\_frame.c} đưa vào từng độ dài từ 0 byte tới khi đủ một frame lớn nhất;
+\code{tests/test\_stream.c} ép \code{send()} chỉ gửi được một phần. Trong \code{tests/test\_day1.py}, client gửi lệnh
+\code{PING} từng byte một, rồi gửi liền 40 lệnh trong một lần, và cả hai trường hợp đều nhận đủ phản hồi.
+
+\section{Cài đặt giao tiếp Socket phía Server}\label{sec:socketserver}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+
+\subsection{Khởi tạo và tiếp nhận kết nối}
+\goiy{\code{socket()}, \code{bind()}, \code{listen()}, \code{accept()}, chế độ non-blocking.
+Nguồn: \code{server/io/io\_multiplexing.c}.}
+
+\subsection{Cơ chế xử lý nhiều Client đồng thời}
+\goiy{Một vòng lặp \code{select()}, tối đa 30 client trong một luồng. Hình một vòng lặp.
+Có thể dựa trên ảnh \code{picture/02-co-che-vao-ra-socket.png}.}
+
+\subsection{Cơ chế gửi và nhận dữ liệu}
+\goiy{Bộ đệm nhận và gửi riêng cho từng client, gửi hoặc nhận được một phần, client nhận chậm.
+Nguồn: \code{server/net/client.c}.}
+
+\subsection{Quản lý kết nối và giải phóng tài nguyên}
+\goiy{Khi client ngắt giữa chừng: đóng socket, bỏ khóa, xóa file tạm. Dừng server bằng SIGINT/SIGTERM.}
+
+\section{Cài đặt giao tiếp Socket phía Client}
+\subsection{Client dòng lệnh}
+\nguoithuchien{\todo{người thực hiện}}
+\goiy{Kết nối, gửi đủ, nhận đủ một frame trong \code{client/client.c}.}
+
+\subsection{Cầu nối của giao diện Web}
+\nguoithuchien{Đỗ Khắc Hoàng}
+\goiy{Chuyển một request HTTP thành frame TLP, dùng lại kết nối, truyền từng khúc không giữ cả file trong RAM.}
+
+\section{Cơ chế tiếp nhận và điều phối lệnh}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{\code{command\_dispatch()} trong \code{server/protocol/command.c}: đọc JSON, kiểm tra đăng nhập,
+gọi hàm xử lý, ghi nhật ký, trả lời. Cách xử lý bản tin không hợp lệ.}
+
+% ======================================================================
+\chapter{THIẾT KẾ VÀ CÀI ĐẶT CÁC PHÂN HỆ CHỨC NĂNG}
+% ======================================================================
+
+\section{Phân hệ tài khoản và phiên}
+\subsection{Đăng ký tài khoản}\label{sec:dangky}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{Kiểm tra dữ liệu, trùng tên, băm mật khẩu PBKDF2-HMAC-SHA256 với salt ngẫu nhiên, tạo thư mục gốc
+trong cùng transaction. Nguồn: \code{server/auth/}. Ảnh: \code{picture/03-...png}.}
+
+\subsection{Hồ sơ và đổi mật khẩu}\label{sec:hoso}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{\code{GET\_PROFILE}, \code{UPDATE\_PROFILE}, \code{CHANGE\_PASSWORD}.}
+
+\subsection{Đăng nhập và quản lý phiên}\label{sec:phien}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{Phiên gắn với từng kết nối, từ chối lệnh khi chưa đăng nhập, giới hạn 5 lần sai, đăng xuất.
+Ảnh: \code{picture/04-...png}.}
+
+\section{Phân hệ quản lý file và thư mục}
+\subsection{Thao tác với file}\label{sec:thaotacfile}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{Đổi tên, xóa, sao chép, di chuyển theo Resource ID. Sao chép theo khúc 64 KiB để không chặn client khác.
+Nguồn: \code{server/resources/resource.c}, \code{server/copy/copy.c}. Ảnh: \code{picture/08-...png}.}
+
+\subsection{Thao tác với thư mục}\label{sec:thaotacthumuc}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{\code{LIST}, \code{CWD}, \code{MKDIR}; xóa và sao chép cả cây; chặn chuyển thư mục vào cây con của nó.
+Ảnh: \code{picture/09-...png}.}
+
+\subsection{Xử lý tranh chấp tài nguyên}\label{sec:tranhchap}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{Giảng viên đã lưu ý riêng phần này. Trả lời rõ: file đang được tải thì có xóa, sửa được không, ai bị từ chối
+và nhận mã lỗi gì. Bảng tổ hợp thao tác. Nguồn: \code{server/resources/locks.c}.}
+
+\section{Tìm kiếm file và lựa chọn tải xuống}\label{sec:timkiem}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{Tìm theo tên bằng SQLite, lọc theo quyền, phân trang, trả vị trí và File ID để tải.
+Nguồn: \code{server/resources/search.c}. Ảnh: \code{picture/10-...png}.}
+
+\section{Phân hệ truyền file}
+\subsection{Upload và download file}\label{sec:truyenfile}
+\nguoithuchien{Đỗ Khắc Hoàng}
+\goiy{Trình tự bản tin của một lượt upload và một lượt download (hình tuần tự), kiểm tra SHA-256.
+Nguồn: \code{server/transfer/transfer.c}.}
+
+\subsection{Xử lý file kích thước lớn}\label{sec:filelon}
+\nguoithuchien{Đỗ Khắc Hoàng}
+\goiy{Truyền theo khúc 64 KiB với bộ nhớ giới hạn, file tạm, ngắt kết nối giữa chừng.
+Yêu cầu của giảng viên là truyền được file 30 GB: chỉ ghi kết quả đã thật sự đo.}
+
+\subsection{Upload và download thư mục}\label{sec:truyenthumuc}
+\nguoithuchien{Đỗ Khắc Hoàng}
+\goiy{Duyệt cây bằng DFS, manifest, giữ cả thư mục rỗng, truyền song song hai file.
+Nguồn: \code{server/transfer/manifest.c}, \code{web/static/app.js}.}
+
+\section{Phân hệ phân quyền}\label{sec:phanquyen}
+\nguoithuchien{Đỗ Khắc Hoàng}
+\goiy{Chủ sở hữu, ba chế độ Private, Shared, Public; quyền r/w/x cho từng người; kiểm tra thư mục cha; cấp quyền
+đệ quy. Bảng quyền cần có cho từng lệnh. Nguồn: \code{server/permissions/acl.c}.}
+
+\section{Ghi nhật ký hoạt động}\label{sec:nhatky}
+\nguoithuchien{Nguyễn Duy Hưng}
+\sauy
+\goiy{Ghi những gì, khi nào, và những gì không bao giờ được ghi (mật khẩu, nội dung file). Vài dòng nhật ký ví dụ.
+Ảnh: \code{picture/11-...png}.}
+
+\section{Xây dựng giao diện người dùng}\label{sec:giaodien}
+\nguoithuchien{Đỗ Khắc Hoàng}
+\goiy{Ảnh chụp từng màn hình kèm mô tả ngắn: đăng nhập, danh sách file, chia sẻ, tìm kiếm, tiến độ truyền file.
+Thêm ảnh client dòng lệnh.}
+
+% ======================================================================
+\chapter{TRIỂN KHAI VÀ KIỂM THỬ HỆ THỐNG}
+% ======================================================================
+
+\section{Môi trường và hướng dẫn chạy chương trình}
+\goiy{Cấu hình máy, các gói cần cài, lệnh build và chạy (lấy từ \code{README.md}), cách nhiều máy dùng chung
+một server trong mạng LAN.}
+
+\section{Kiểm thử giao thức truyền thông}
+\goiy{Các trường hợp frame bị chia nhỏ, dính liền, sai \code{Type}, sai \code{Length} và phản ứng của server.
+Nguồn: \code{tests/test\_day1.py}, \code{tests/test\_stream.c}.}
+
+\section{Kiểm thử chức năng}
+\goiy{Bảng: chức năng, cách kiểm tra, kết quả. Ghi đúng số test đã chạy và máy đã chạy.}
+
+\section{Kiểm thử nhiều Client hoạt động đồng thời}
+\goiy{Kết nối thứ 31, một client chậm có làm chậm client khác không, nhiều máy thật trong cùng mạng.}
+
+\section{Kiểm thử file lớn}
+\goiy{Kích thước file, thời gian, bộ nhớ server dùng, SHA-256 hai phía. Cần đo thật rồi mới điền.}
+
+% ======================================================================
+\chapter{KẾT LUẬN}
+% ======================================================================
+
+\section{Kết quả đạt được}
+\goiy{Đối chiếu lần lượt với các mục tiêu ở Chương 1. Bài học rút ra khi làm.}
+
+\section{Hạn chế}
+\goiy{Nêu thật, ví dụ: dữ liệu truyền chưa mã hóa, tối đa 30 kết nối, chưa tải tiếp được khi đứt giữa chừng,
+server không chủ động báo thay đổi cho client. Kiểm tra lại từng ý với code trước khi giữ.}
+
+\section{Hướng phát triển}
+\goiy{Mỗi hướng nên ứng với một hạn chế ở trên.}
+
+% ======================================================================
+%                            TÀI LIỆU THAM KHẢO
+% ======================================================================
+% Dẫn trong bài bằng \cite{rfc9293}. Bỏ tài liệu nào không dùng tới.
+\clearpage
+\phantomsection
+\addcontentsline{toc}{chapter}{TÀI LIỆU THAM KHẢO}
+\markboth{TÀI LIỆU THAM KHẢO}{}
+\begin{thebibliography}{9}
+\bibitem{rfc9293} W. Eddy. \emph{Transmission Control Protocol (TCP)}. RFC 9293. IETF, 2022.
+\bibitem{rfc8259} T. Bray. \emph{The JavaScript Object Notation (JSON) Data Interchange Format}. RFC 8259. IETF, 2017.
+\bibitem{rfc8018} K. Moriarty, B. Kaliski, A. Rusch. \emph{PKCS \#5: Password-Based Cryptography Specification
+  Version 2.1}. RFC 8018. IETF, 2017.
+\bibitem{unp} W. R. Stevens, B. Fenner, A. M. Rudoff. \emph{UNIX Network Programming, Volume 1:
+  The Sockets Networking API}. 3rd ed. Addison-Wesley, 2003.
+\bibitem{select} Linux man-pages project. \emph{select(2)}.
+  \url{https://man7.org/linux/man-pages/man2/select.2.html}.
+\bibitem{sqlite} SQLite. \emph{SQLite Documentation}. \url{https://www.sqlite.org/docs.html}.
+\bibitem{khung} MaiMinhQuan. \emph{IT4062-file-sharing} (dự án tham khảo phần khung socket).
+  \url{https://github.com/MaiMinhQuan/IT4062-file-sharing}.
+\end{thebibliography}
+
+% ======================================================================
+%                                 PHỤ LỤC
+% ======================================================================
+\appendix
+\chuongphu{PHỤ LỤC}
+\setcounter{chapter}{1}    % Để bảng, hình trong phụ lục mang số A.1, A.2...
+\setcounter{table}{0}
+\setcounter{figure}{0}
+
+\section*{Phụ lục A. Đặc tả chi tiết các lệnh của giao thức}
+\addcontentsline{toc}{section}{Phụ lục A. Đặc tả chi tiết các lệnh của giao thức}
+\goiy{Bảng lệnh, tham số và kết quả, lấy từ \code{docs/protocol.md}.}
+
+\section*{Phụ lục B. Các kịch bản kiểm thử chi tiết}
+\addcontentsline{toc}{section}{Phụ lục B. Các kịch bản kiểm thử chi tiết}
+\goiy{Các bước, kết quả mong đợi và kết quả thực tế.}
+
+\section*{Phụ lục C. Liên kết mã nguồn}
+\addcontentsline{toc}{section}{Phụ lục C. Liên kết mã nguồn}
+Mã nguồn: \url{https://github.com/ZuyHung05/LTM-2026.1}
+
+\end{document}
