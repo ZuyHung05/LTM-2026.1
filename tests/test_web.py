@@ -65,7 +65,9 @@ class WebTest(unittest.TestCase):
         if cookie:
             self.sid = cookie.split('sid=')[1].split(';')[0]
         is_json = reply.getheader('Content-Type', '').startswith('application/json')
-        return reply.status, json.loads(data) if is_json else data
+        if is_json:
+            return reply.status, json.loads(data)
+        return reply.status, data
 
     def command(self, cmd, **args):
         return self.call('POST', '/api/command', {'cmd': cmd, 'args': args})[1]

@@ -1,3 +1,11 @@
+/*
+ * Khóa và giữ chỗ tên, lưu trong RAM (server một luồng nên không cần mutex).
+ *
+ *   Khóa (locks):       tài nguyên đang được tải xuống hoặc copy, không ai được xóa/đổi tên/chuyển.
+ *   Giữ chỗ (reserves): tên của file đang tải lên, chưa có trong DB, không ai được dùng trùng.
+ *
+ * Khóa một thư mục là khóa mọi thứ bên trong nó, nên các hàm đều phải xét quan hệ cha - con.
+ */
 #include "locks.h"
 #include "resource.h"
 #include <stdio.h>
@@ -20,7 +28,7 @@ typedef struct {
     char name[256];
 } ReserveItem;
 
-/* Dùng 2 mảng tĩnh đơn giản kiểu HW (không malloc/free, không rò rỉ bộ nhớ). */
+/* Hai mảng cố định, ô nào used = 0 là trống. */
 static LockItem locks[MAX_LOCKS];
 static ReserveItem reserves[MAX_RESERVES];
 
@@ -35,7 +43,8 @@ static ReserveItem reserves[MAX_RESERVES];
  * @return RESULT_OK nếu giữ khóa thành công; BUSY nếu xung đột; IO_ERROR nếu đầy bảng khóa hoặc lỗi DB.
  */
 Result lock_acquire(int64_t id, LockMode mode, int client) {
-    /* 1. Khóa trên cha bảo vệ cả cây; khóa ghi xung đột với khóa đọc ở con. */
+    /* 1. So với từng khóa đang có. Hai khóa đọc thì sống chung được, còn lại là xung đột nếu
+     *    mục này nằm trong mục kia hoặc ngược lại. */
     for (int i = 0; i < MAX_LOCKS; ++i) {
         if (!locks[i].used || (mode == LOCK_READ && locks[i].mode == LOCK_READ)) continue;
         int inside = 0;

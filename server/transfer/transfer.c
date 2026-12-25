@@ -1,8 +1,14 @@
+/*
+ * Upload và download một file. Mỗi lượt select() chỉ xử lý một khúc 64 KiB, nên file 30 GB cũng
+ * không nằm trong RAM và không chặn client khác.
+ *
+ *   Upload:   UPLOAD_BEGIN -> READY -> FILE_DATA... -> FILE_END -> kiểm SHA-256 -> lưu DB -> {id}
+ *   Download: DOWNLOAD_BEGIN -> READY -> FILE_DATA... -> FILE_END (client tự kiểm SHA-256)
+ */
 #include "transfer.h"
-#include "../net/stream.h"
+#include "../database/db.h"
 #include "../permissions/acl.h"
 #include "../protocol/command.h"
-#include "../protocol/json_args.h"
 #include "../resources/locks.h"
 #include "../resources/resource.h"
 #include "../resources/storage.h"
@@ -61,19 +67,24 @@ void transfer_cleanup(Client *c) {
 void transfer_abort(Client *c) {
     struct Transfer *t = c->transfer;
     if (t == NULL) return;
-    if (t->is_upload) command_audit(c, "UPLOAD", 0, IO_ERROR);
-    else command_audit(c, "DOWNLOAD", t->resource_id, IO_ERROR);
+    if (t->is_upload) {
+        audit_log(c->user_id, "UPLOAD", 0, IO_ERROR, NULL);
+    } else {
+        audit_log(c->user_id, "DOWNLOAD", t->resource_id, IO_ERROR, NULL);
+    }
     transfer_cleanup(c);
 }
 
 /**
- * @brief Đọc kích thước file (số nguyên trong khoảng `0..2^53 - 1`) từ phần tử JSON.
+ * @brief Đọc trường `size` (số nguyên trong khoảng `0..2^53 - 1`) của object JSON.
  *
- * @param[in]  item  Phần tử cJSON chứa kích thước file.
+ * @param[in]  args  Object JSON có trường `size`.
  * @param[out] size  Nhận giá trị kích thước `uint64_t` khi hợp lệ (thuộc caller).
  * @return 1 nếu hợp lệ và đã ghi `*size`; 0 nếu thiếu, sai kiểu, âm hoặc có phần thập phân.
  */
-static int read_size(const cJSON *item, uint64_t *size) {
+static int read_size(const cJSON *args, uint64_t *size) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(args, "size");
+    /* JSON lưu số dạng double, chỉ chính xác tới 2^53 - 1 (khoảng 9 triệu GB). */
     if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > 9007199254740991.0)
         return 0;
     *size = (uint64_t)item->valuedouble;
@@ -96,35 +107,40 @@ Result handle_upload_begin(Client *c, const cJSON *args, cJSON **data) {
     /* 1. Đọc tham số. */
     int64_t parent_id = 0;
     uint64_t size = 0;
-    const cJSON *name = cJSON_GetObjectItemCaseSensitive(args, "name");
-    if (!optional_id(args, "parent_id", c->cwd_id, &parent_id) || !cJSON_IsString(name) ||
-        !resource_valid_name(name->valuestring) ||
-        !read_size(cJSON_GetObjectItemCaseSensitive(args, "size"), &size))
+    const char *name = json_text(args, "name");
+    if (!optional_id(args, "parent_id", c->cwd_id, &parent_id) || !resource_valid_name(name) ||
+        !read_size(args, &size)) {
         return BAD_REQUEST;
+    }
 
     /* 2. Kiểm quyền tạo và giữ tên để hai người không upload trùng nhau. */
+    int slot = (int)(c - clients);
     Result r = acl_can(c->user_id, parent_id, ACTION_CREATE);
     if (r != RESULT_OK) return r;
-    r = resource_reserve_name(parent_id, name->valuestring, (int)(c - clients));
+    r = resource_reserve_name(parent_id, name, slot);
     if (r != RESULT_OK) return r;
 
     /* 3. Tạo trạng thái; từ đây mọi lỗi chỉ cần gọi transfer_cleanup(). */
     struct Transfer *t = calloc(1, sizeof(*t));
     if (t == NULL) {
-        reservation_release(parent_id, name->valuestring, (int)(c - clients));
+        reservation_release(parent_id, name, slot);
         return IO_ERROR;
     }
     c->transfer = t;
     t->is_upload = 1;
     t->size = size;
     t->parent_id = parent_id;
-    strcpy(t->name, name->valuestring); /* resource_valid_name đã bảo đảm <= 255 byte. */
+    strcpy(t->name, name); /* resource_valid_name đã bảo đảm <= 255 byte. */
+
+    /* 4. Chuẩn bị tính SHA-256 dần theo từng khúc, và mở file tạm để ghi. */
     t->hash = EVP_MD_CTX_new();
     if (t->hash == NULL || EVP_DigestInit_ex(t->hash, EVP_sha256(), NULL) != 1 ||
         storage_make_temp(t->temp_path, sizeof(t->temp_path), &t->file) != RESULT_OK) {
         transfer_cleanup(c);
         return IO_ERROR;
     }
+
+    /* 5. READY: client được phép gửi FILE_DATA. */
     *data = cJSON_CreateObject();
     cJSON_AddStringToObject(*data, "state", "READY");
     return RESULT_OK;
@@ -176,13 +192,14 @@ static Result finish_upload(Client *c, const Frame *f, int64_t *id) {
     cJSON *end = cJSON_ParseWithLength((const char *)f->payload, f->len);
     uint64_t size = 0;
     char hex[65] = "";
-    const cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(end, "sha256");
+    const char *sha256 = json_text(end, "sha256");
     Result r = BAD_REQUEST;
-    if (read_size(cJSON_GetObjectItemCaseSensitive(end, "size"), &size) && cJSON_IsString(sha256))
+    if (read_size(end, &size) && sha256 != NULL) {
         r = finish_hash(t, hex);
-    if (r == RESULT_OK &&
-        (size != t->size || t->done != t->size || strcmp(hex, sha256->valuestring) != 0))
+    }
+    if (r == RESULT_OK && (size != t->size || t->done != t->size || strcmp(hex, sha256) != 0)) {
         r = INTEGRITY_ERROR;
+    }
     cJSON_Delete(end);
     if (r != RESULT_OK) return r;
 
@@ -195,13 +212,25 @@ static Result finish_upload(Client *c, const Frame *f, int64_t *id) {
         return IO_ERROR;
     t->temp_path[0] = '\0';
 
-    /* 3. Ghi metadata; nếu lỗi thì bỏ blob vừa chuyển. */
-    UploadCommit commit = {.owner_id = c->user_id, .parent_id = t->parent_id, .name = t->name,
-                           .storage_key = key, .sha256 = hex, .size = t->size,
-                           .client_id = (int)(c - clients)};
-    r = resource_commit_upload(&commit, id);
-    if (r != RESULT_OK) storage_remove_blob(key);
-    return r;
+    /* 3. Thêm file vào DB; từ lúc này file mới hiện trong LIST. Lỗi thì xóa file vừa chuyển. */
+    r = IO_ERROR;
+    sqlite3_stmt *stmt = db_prepare("INSERT INTO resources(owner_id, parent_id, name, kind, size, "
+                                    "storage_key, sha256) VALUES(?, ?, ?, 'FILE', ?, ?, ?)");
+    if (stmt != NULL) {
+        sqlite3_bind_int64(stmt, 1, c->user_id);
+        sqlite3_bind_int64(stmt, 2, t->parent_id);
+        sqlite3_bind_text(stmt, 3, t->name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)t->size);
+        sqlite3_bind_text(stmt, 5, key, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 6, hex, -1, SQLITE_TRANSIENT);
+        r = db_finish_write(stmt);
+    }
+    if (r != RESULT_OK) {
+        storage_remove_blob(key);
+        return r;
+    }
+    *id = sqlite3_last_insert_rowid(db_handle());
+    return RESULT_OK;
 }
 
 /**
@@ -218,14 +247,17 @@ int transfer_on_frame(Client *c, const Frame *f) {
     struct Transfer *t = c->transfer;
     if (t == NULL || !t->is_upload) return command_respond(c, INVALID_STATE, NULL);
     if (f->type == FILE_DATA) {
-        if (t->result == RESULT_OK) t->result = save_chunk(t, f);
+        if (t->result == RESULT_OK) {
+            t->result = save_chunk(t, f);
+        }
         return 0;
     }
 
+    /* FILE_END: kiểm tra, lưu, dọn dẹp rồi trả lời một lần duy nhất. */
     int64_t id = 0;
     Result r = finish_upload(c, f, &id);
     transfer_cleanup(c);
-    return command_transfer_finished(c, "UPLOAD", r, id);
+    return command_finish(c, "UPLOAD", r, id);
 }
 
 /**
@@ -238,8 +270,10 @@ int transfer_on_frame(Client *c, const Frame *f) {
  */
 Result handle_download_begin(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) return UNAUTHENTICATED;
+
+    /* 1. Phải là file và có quyền đọc. */
     int64_t id = 0;
-    if (!json_id(cJSON_GetObjectItemCaseSensitive(args, "id"), &id)) return BAD_REQUEST;
+    if (!json_id(args, "id", &id)) return BAD_REQUEST;
     Resource item;
     Result r = resource_get(id, &item);
     if (r != RESULT_OK) return r;
@@ -247,7 +281,7 @@ Result handle_download_begin(Client *c, const cJSON *args, cJSON **data) {
     r = acl_can(c->user_id, id, ACTION_READ);
     if (r != RESULT_OK) return r;
 
-    /* Khóa đọc: trong lúc tải, lệnh xóa/đổi tên/di chuyển file này nhận BUSY. */
+    /* 2. Khóa đọc: trong lúc tải, lệnh xóa/đổi tên/di chuyển file này nhận BUSY. */
     r = lock_acquire(id, LOCK_READ, (int)(c - clients));
     if (r != RESULT_OK) return r;
     struct Transfer *t = calloc(1, sizeof(*t));
@@ -265,6 +299,7 @@ Result handle_download_begin(Client *c, const cJSON *args, cJSON **data) {
         return IO_ERROR;
     }
 
+    /* 3. Báo tên, kích thước, SHA-256. Dữ liệu do transfer_on_writable() gửi ở các lượt sau. */
     *data = cJSON_CreateObject();
     cJSON_AddStringToObject(*data, "state", "READY");
     cJSON_AddStringToObject(*data, "name", item.name);
@@ -297,7 +332,7 @@ static int finish_download(Client *c) {
     if (frame_enqueue(c, FILE_END, json, (uint32_t)len) < 0) return -1;
     int64_t id = t->resource_id;
     transfer_cleanup(c);
-    command_audit(c, "DOWNLOAD", id, RESULT_OK);
+    audit_log(c->user_id, "DOWNLOAD", id, RESULT_OK, NULL);
     return 0;
 }
 
@@ -311,13 +346,18 @@ int transfer_on_writable(Client *c) {
     struct Transfer *t = c->transfer;
     if (t->done == t->size) return finish_download(c);
 
+    /* Đọc một khúc 64 KiB, khúc cuối có thể ngắn hơn. */
     uint8_t chunk[DATA_MAX];
     uint64_t left = t->size - t->done;
-    size_t want = (left < DATA_MAX) ? (size_t)left : DATA_MAX;
+    size_t want = DATA_MAX;
+    if (left < DATA_MAX) {
+        want = (size_t)left;
+    }
     if (fread(chunk, 1, want, t->file) != want) {
+        /* File trên đĩa hỏng hoặc ngắn hơn trong DB: gửi RESPONSE lỗi thay cho FILE_END. */
         int64_t id = t->resource_id;
         transfer_cleanup(c);
-        return command_transfer_finished(c, "DOWNLOAD", IO_ERROR, id);
+        return command_finish(c, "DOWNLOAD", IO_ERROR, id);
     }
     t->done += want;
     return frame_enqueue(c, FILE_DATA, chunk, (uint32_t)want);
@@ -327,13 +367,9 @@ int transfer_on_writable(Client *c) {
  * @brief Xử lý `CANCEL {}`: hủy lượt truyền đang chạy, ghi audit lỗi và giữ kết nối mở.
  *
  * @param[in,out] c     Kết nối client đang có `c->transfer != NULL`.
- * @param[in]     args  Object JSON tham số (không dùng).
- * @param[out]    data  Không sử dụng.
  * @return RESULT_OK khi hủy xong; UNAUTHENTICATED nếu chưa đăng nhập; INVALID_STATE nếu không có transfer.
  */
-Result handle_cancel(Client *c, const cJSON *args, cJSON **data) {
-    (void)args;
-    (void)data;
+Result handle_cancel(Client *c) {
     if (!c->authenticated) return UNAUTHENTICATED;
     if (c->transfer == NULL) return INVALID_STATE;
     transfer_abort(c);

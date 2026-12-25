@@ -49,7 +49,12 @@ static int has_users_table(void) {
         return -1;
     }
     int step = sqlite3_step(stmt);
-    int found = step == SQLITE_ROW ? 1 : step == SQLITE_DONE ? 0 : -1;
+    int found = -1;
+    if (step == SQLITE_ROW) {
+        found = 1;
+    } else if (step == SQLITE_DONE) {
+        found = 0;
+    }
     sqlite3_finalize(stmt);
     return found;
 }
@@ -147,4 +152,38 @@ Result db_finish_write(sqlite3_stmt *stmt) {
     if (step == SQLITE_DONE) return RESULT_OK;
     if (step == SQLITE_CONSTRAINT) return CONFLICT;
     return IO_ERROR;
+}
+
+/**
+ * @brief Mở transaction SQLite.
+ *
+ * Dùng khi một thao tác cần nhiều câu ghi, ví dụ REGISTER vừa thêm user vừa thêm thư mục root.
+ *
+ * @return RESULT_OK nếu mở được; IO_ERROR nếu SQLite lỗi.
+ */
+Result db_begin(void) {
+    if (sqlite3_exec(conn, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+        return IO_ERROR;
+    }
+    return RESULT_OK;
+}
+
+/**
+ * @brief Kết thúc transaction theo kết quả của các câu ghi trước đó.
+ *
+ * Nhờ hàm này, chỗ nào gặp lỗi giữa transaction chỉ cần viết `return db_end(IO_ERROR);`.
+ *
+ * @param[in] r  Kết quả của các câu ghi trong transaction.
+ * @return RESULT_OK nếu đã COMMIT; ngược lại là mã lỗi `r`, hoặc IO_ERROR nếu COMMIT lỗi.
+ */
+Result db_end(Result r) {
+    /* Mọi câu ghi đều tốt thì lưu thật xuống file DB. */
+    if (r == RESULT_OK && sqlite3_exec(conn, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        r = IO_ERROR;
+    }
+    /* Có lỗi ở bất kỳ bước nào thì bỏ hết, DB trở lại như trước BEGIN. */
+    if (r != RESULT_OK) {
+        sqlite3_exec(conn, "ROLLBACK", NULL, NULL, NULL);
+    }
+    return r;
 }

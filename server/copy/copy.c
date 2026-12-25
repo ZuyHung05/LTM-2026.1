@@ -1,25 +1,38 @@
+/*
+ * Lệnh COPY. Server chỉ có một luồng, nên nếu copy một mạch file 10 GB thì mọi client khác phải chờ.
+ * Vì vậy COPY được chia thành nhiều bước nhỏ, mỗi lượt select() làm một bước:
+ *
+ *   copy_start: kiểm quyền, khóa nguồn, giữ tên ở đích
+ *   copy_step:  mở file -> chép từng 64 KiB -> xong file -> ... -> publish_tree ghi cả cây vào DB
+ *
+ * Người dùng chỉ thấy bản copy sau bước cuối; lỗi giữa chừng thì không để lại gì.
+ */
 #include "copy.h"
 #include "../database/db.h"
 #include "../permissions/acl.h"
+#include "../protocol/command.h"
 #include "../resources/locks.h"
 #include "../resources/resource.h"
 #include "../resources/storage.h"
-#include "../resources/tree.h"
-#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Một job giữ snapshot nhỏ; nội dung file luôn đọc/ghi từng khúc 64 KiB. */
+/* Trạng thái của một lần COPY đang chạy. */
 struct CopyJob {
-    TreeSnapshot *tree;
-    char (*keys)[65];
-    int64_t *new_ids;
-    FILE *src_file, *tmp_file;
-    int index, client_id, committed;
-    int64_t dest_id;
-    uint64_t copied;
+    TreeSnapshot *tree; /* Danh sách mọi mục cần copy, cha đứng trước con. */
+    char (*keys)[65];   /* keys[i]: tên file mới trên đĩa của mục thứ i. */
+    int64_t *new_ids;   /* new_ids[i]: ID mới trong DB của mục thứ i. */
+
+    int index;       /* Đang copy tới mục thứ mấy. */
+    FILE *src_file;  /* File nguồn đang đọc; NULL nếu chưa mở. */
+    FILE *tmp_file;  /* File tạm đang ghi. */
     char tmp_path[64];
+    uint64_t copied; /* Số byte đã chép của file hiện tại. */
+
+    int64_t dest_id; /* Thư mục đích. */
+    int client_id;   /* Vị trí client trong mảng clients, để nhả khóa. */
+    int committed;   /* 1 khi đã ghi vào DB, từ đó không được xóa các file mới nữa. */
 };
 
 /**
@@ -32,6 +45,8 @@ struct CopyJob {
 void copy_cleanup(Client *c) {
     if (c == NULL || c->copy_job == NULL) return;
     struct CopyJob *job = c->copy_job;
+
+    /* 1. Đóng file đang mở, xóa file tạm và các file mới nếu chưa kịp ghi vào DB. */
     if (job->src_file) fclose(job->src_file);
     if (job->tmp_file) fclose(job->tmp_file);
     if (job->tmp_path[0]) storage_remove_temp(job->tmp_path);
@@ -40,10 +55,12 @@ void copy_cleanup(Client *c) {
             if (job->keys[i][0]) storage_remove_blob(job->keys[i]);
         }
     }
+    /* 2. Nhả khóa nguồn và tên đã giữ ở đích. */
     if (job->tree != NULL) {
         lock_release(job->tree->entries[0].resource.id, job->client_id);
         reservation_release(job->dest_id, job->tree->entries[0].resource.name, job->client_id);
     }
+    /* 3. Giải phóng bộ nhớ. */
     free(job->tree);
     free(job->keys);
     free(job->new_ids);
@@ -68,14 +85,20 @@ static Result prepare_job(Client *c, int64_t source_id, const char *name) {
     job->new_ids = calloc(TREE_MAX, sizeof(*job->new_ids));
     if (job->tree == NULL || job->keys == NULL || job->new_ids == NULL) return IO_ERROR;
 
+    /* 1. Chụp cây và kiểm quyền đọc từng mục; thiếu một mục thì từ chối cả lệnh. */
     Result r = tree_snapshot(source_id, job->tree);
     if (r != RESULT_OK) return r;
     for (int i = 0; i < job->tree->count; ++i) {
         const Resource *item = &job->tree->entries[i].resource;
-        Action action = (item->kind == RESOURCE_DIR) ? ACTION_LIST : ACTION_COPY;
+        Action action = ACTION_COPY;
+        if (item->kind == RESOURCE_DIR) {
+            action = ACTION_LIST;
+        }
         r = acl_can(c->user_id, item->id, action);
         if (r != RESULT_OK) return r;
     }
+
+    /* 2. Khóa đọc nguồn: trong lúc copy không ai xóa hay đổi tên được. Rồi giữ tên ở đích. */
     r = lock_acquire(source_id, LOCK_READ, job->client_id);
     if (r != RESULT_OK) return r;
     return resource_reserve_name(job->dest_id, name, job->client_id);
@@ -95,12 +118,16 @@ static Result prepare_job(Client *c, int64_t source_id, const char *name) {
  */
 Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
     if (c->copy_job != NULL || c->transfer != NULL) return INVALID_STATE;
+
+    /* 1. Nguồn phải tồn tại, đích phải là thư mục. */
     Resource src, dst;
     Result r = resource_get(source_id, &src);
     if (r != RESULT_OK) return r;
     r = resource_get(destination_id, &dst);
     if (r != RESULT_OK) return r;
     if (dst.kind != RESOURCE_DIR) return BAD_REQUEST;
+
+    /* 2. Không copy thư mục vào bên trong chính nó; phải được ghi vào đích. */
     int inside = 0;
     r = resource_is_descendant(destination_id, source_id, &inside);
     if (r != RESULT_OK) return r;
@@ -108,7 +135,7 @@ Result copy_start(Client *c, int64_t source_id, int64_t destination_id) {
     r = acl_can(c->user_id, destination_id, ACTION_CREATE);
     if (r != RESULT_OK) return r;
 
-    /* Gắn job vào client ngay: từ đây mọi lỗi chỉ cần gọi copy_cleanup(c). */
+    /* 3. Gắn job vào client ngay: từ đây mọi lỗi chỉ cần gọi copy_cleanup(c). */
     struct CopyJob *job = calloc(1, sizeof(*job));
     if (job == NULL) return IO_ERROR;
     c->copy_job = job;
@@ -171,45 +198,49 @@ static Result finish_file(struct CopyJob *job, const Resource *item) {
  */
 static Result publish_tree(Client *c, int64_t *created_id) {
     struct CopyJob *job = c->copy_job;
-    sqlite3 *db = db_handle();
-    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return IO_ERROR;
-    const char *sql = "INSERT INTO resources(owner_id,parent_id,name,kind,visibility,size,storage_key,sha256) "
-                      "VALUES(?,?,?,?,'PRIVATE',?,?,?)";
-    sqlite3_stmt *stmt = db_prepare(sql);
-    if (stmt == NULL) {
-        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        return IO_ERROR;
+
+    /* 1. Mọi file đã nằm trên đĩa, giờ thêm các dòng vào DB trong một transaction. */
+    Result r = db_begin();
+    if (r != RESULT_OK) {
+        return r;
     }
-    Result r = RESULT_OK;
     for (int i = 0; i < job->tree->count; ++i) {
-        TreeEntry *entry = &job->tree->entries[i];
-        Resource *src = &entry->resource;
-        int64_t parent = entry->parent_index < 0 ? job->dest_id : job->new_ids[entry->parent_index];
-        sqlite3_reset(stmt);
-        sqlite3_clear_bindings(stmt);
+        const TreeEntry *entry = &job->tree->entries[i];
+        const Resource *src = &entry->resource;
+
+        /* 2. Tìm cha mới: gốc nằm trong thư mục đích, còn lại nằm trong bản copy của cha cũ.
+         *    Cha đứng trước con nên lúc này new_ids của cha chắc chắn đã có. */
+        int64_t parent_id = job->dest_id;
+        if (entry->parent_index >= 0) {
+            parent_id = job->new_ids[entry->parent_index];
+        }
+
+        /* 3. Bản copy thuộc về người copy và mặc định PRIVATE. */
+        sqlite3_stmt *stmt = db_prepare("INSERT INTO resources(owner_id, parent_id, name, kind, "
+                                        "size, storage_key, sha256) VALUES(?, ?, ?, ?, ?, ?, ?)");
+        if (stmt == NULL) {
+            return db_end(IO_ERROR);
+        }
         sqlite3_bind_int64(stmt, 1, c->user_id);
-        sqlite3_bind_int64(stmt, 2, parent);
+        sqlite3_bind_int64(stmt, 2, parent_id);
         sqlite3_bind_text(stmt, 3, src->name, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(stmt, 4, src->kind == RESOURCE_DIR ? "DIR" : "FILE", -1, SQLITE_STATIC);
-        sqlite3_bind_int64(stmt, 5, src->kind == RESOURCE_FILE ? (sqlite3_int64)src->size : 0);
-        if (src->kind == RESOURCE_FILE) {
+        if (src->kind == RESOURCE_DIR) {
+            sqlite3_bind_text(stmt, 4, "DIR", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(stmt, 5, 0); /* Thư mục không có file: cột 6, 7 để NULL. */
+        } else {
+            sqlite3_bind_text(stmt, 4, "FILE", -1, SQLITE_STATIC);
+            sqlite3_bind_int64(stmt, 5, (sqlite3_int64)src->size);
             sqlite3_bind_text(stmt, 6, job->keys[i], -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(stmt, 7, src->sha256, -1, SQLITE_TRANSIENT);
-        } else {
-            sqlite3_bind_null(stmt, 6);
-            sqlite3_bind_null(stmt, 7);
         }
-        int step = sqlite3_step(stmt);
-        if (step != SQLITE_DONE) {
-            r = step == SQLITE_CONSTRAINT ? CONFLICT : IO_ERROR;
-            break;
+        r = db_finish_write(stmt);
+        if (r != RESULT_OK) {
+            return db_end(r);
         }
-        job->new_ids[i] = sqlite3_last_insert_rowid(db);
+        job->new_ids[i] = sqlite3_last_insert_rowid(db_handle());
     }
-    sqlite3_finalize(stmt);
-    if (r == RESULT_OK && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) r = IO_ERROR;
+    r = db_end(RESULT_OK);
     if (r != RESULT_OK) {
-        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return r;
     }
     job->committed = 1;
@@ -230,17 +261,23 @@ Result copy_step(Client *c, int *done, int64_t *created_id) {
     if (job == NULL) return INVALID_STATE;
     *done = 0;
     *created_id = 0;
+
+    /* 1. Đã copy hết các file: ghi cả cây vào DB. */
     if (job->index == job->tree->count) {
         Result r = publish_tree(c, created_id);
         if (r == RESULT_OK) *done = 1;
         return r;
     }
+
+    /* 2. Thư mục không có nội dung nên bỏ qua; file thì mở ra ở bước đầu tiên. */
     Resource *item = &job->tree->entries[job->index].resource;
     if (item->kind == RESOURCE_DIR) {
         job->index++;
         return RESULT_OK;
     }
     if (job->src_file == NULL) return open_file(job, item);
+
+    /* 3. Chép thêm một khúc rồi trả quyền cho vòng select() phục vụ client khác. */
     unsigned char buf[65536];
     size_t n = fread(buf, 1, sizeof(buf), job->src_file);
     if (n > 0) {
@@ -248,5 +285,28 @@ Result copy_step(Client *c, int *done, int64_t *created_id) {
         job->copied += n;
         return RESULT_OK;
     }
-    return finish_file(job, item);
+    return finish_file(job, item); /* Đọc được 0 byte: hết file. */
+}
+
+/**
+ * @brief COPY {id, dest_parent_id}: bắt đầu copy file hoặc thư mục.
+ *
+ * Trả RESULT_OK ở đây mới chỉ là "đã bắt đầu". Client nhận RESPONSE khi copy xong hẳn, do
+ * `run_copy()` trong io_multiplexing.c gửi.
+ *
+ * @param[in,out] c     Kết nối gửi lệnh.
+ * @param[in]     args  Tham số của lệnh.
+ * @return RESULT_OK nếu đã bắt đầu; UNAUTHENTICATED, BAD_REQUEST hoặc mã lỗi của `copy_start()`.
+ */
+Result handle_copy(Client *c, const cJSON *args) {
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
+    int64_t id = 0;
+    int64_t dest_id = 0;
+    if (!json_id(args, "id", &id) || !json_id(args, "dest_parent_id", &dest_id)) {
+        return BAD_REQUEST;
+    }
+    c->copy_source_id = id; /* Nhớ lại để ghi audit nếu copy lỗi. */
+    return copy_start(c, id, dest_id);
 }
