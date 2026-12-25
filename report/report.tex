@@ -40,7 +40,7 @@
 \captionsetup{font=small,labelfont=bf,labelsep=period}
 \captionsetup[table]{position=top}
 \usepackage{tikz}
-\usetikzlibrary{positioning}
+\usetikzlibrary{positioning,shapes.geometric,arrows.meta}
 \usepackage{float}
 \usepackage{listings}
 \lstset{basicstyle=\ttfamily\small, breaklines=true, columns=fullflexible, keepspaces=true,
@@ -104,9 +104,9 @@
   \fcolorbox{gray!60}{gray!10}{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{%
   \small\setlength{\parindent}{0pt}\textbf{Cần viết:} #1}}\par\smallskip\fi}
 
-% Sáu ý giảng viên hỏi khi vấn đáp. Mỗi phần của Hưng viết đủ sáu ý, theo mẫu ở Mục 3.1.
-\newcommand{\sauy}{\goiy{đủ sáu ý vấn đáp: (1) luồng xử lý; (2) phối hợp giữa các thành phần; (3) lý do chọn giải pháp;
-(4) xử lý ngoại lệ; (5) khó khăn và cách giải quyết; (6) kiến thức môn học đã vận dụng.}}
+% Cỡ chữ trong hình vẽ: cố định, không theo cỡ chữ và giãn dòng của phần chữ.
+\newcommand{\chuhinh}{\fontsize{9}{11}\selectfont}
+\newcommand{\chuhinhnho}{\fontsize{8}{9.5}\selectfont}
 
 \begin{document}
 
@@ -305,57 +305,93 @@ nguyên dạng nhị phân, không đổi sang chữ, nên file chứa byte \cod
 \end{tabularx}
 \end{table}
 
-\subsection{Luồng xử lý}
-\textbf{Chiều nhận.} Mỗi client có một bộ đệm \code{recv\_buf} dài 128 KiB. Server xử lý theo các bước:
-\begin{enumerate}
-  \item \code{receive\_data()} gọi \code{recv()}, nối các byte mới vào cuối \code{recv\_buf} và tăng \code{recv\_len}.
-  \item \code{frame\_peek()} xem đầu bộ đệm. Chưa đủ 5 byte header, hoặc chưa đủ \code{Length} byte nội dung, thì
-        trả \code{FRAME\_INCOMPLETE}: các byte được giữ lại để chờ lần nhận sau.
-  \item Khi đã đủ (\code{FRAME\_READY}), \code{command\_dispatch()} xử lý frame đó.
-  \item \code{memmove()} kéo phần còn dư về đầu bộ đệm, rồi quay lại bước 2, vì phần dư có thể đã chứa sẵn frame kế tiếp.
-\end{enumerate}
+\subsection{Luồng nhận và gửi bản tin}
+Hình~\ref{fig:luongframe} trình bày đường đi của một bản tin trong server. Server giữ cho mỗi client một socket
+và hai bộ đệm riêng: \code{recv\_buf} chứa các byte đã nhận nhưng chưa xử lý, \code{send\_buf} chứa các byte chờ gửi.
 
-Bảng~\ref{tab:split} minh họa hai lệnh \code{PING} (tổng 58 byte) đến server qua ba lần \code{recv()}.
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\chuhinh, >={Stealth[length=2.4mm]}, thick,
+  b/.style={draw, rounded corners=2pt, align=center, minimum width=4.5cm, minimum height=1.05cm, fill=white},
+  buf/.style={b, fill=blue!10}, sock/.style={b, fill=gray!18},
+  ng/.style={font=\chuhinhnho, align=center}]
+  % Cột trái: chiều nhận
+  \node[sock, minimum width=11.1cm] (so) at (3.3,0) {Một socket TCP (\code{c->fd}): server dùng để nói chuyện với client này\\vừa nhận, vừa gửi};
+  \node[b, minimum width=11.1cm] (cl) at (3.3,1.9) {Client (dòng lệnh hoặc cầu nối Web)};
+  \draw[->] (0,1.37)--(0,0.53) node[ng,midway,right] {client gửi lệnh, dữ liệu file};
+  \draw[->] (6.6,0.53)--(6.6,1.37) node[ng,midway,left] {server gửi phản hồi};
+  \node[b] (rd) at (0,-1.8) {\code{receive\_data()}\\gọi \code{recv()}};
+  \node[buf] (rb) at (0,-3.6) {\code{recv\_buf}\\128 KiB, giữ byte chưa xử lý};
+  \node[draw, diamond, aspect=2.6, align=center, inner sep=1pt, fill=yellow!35] (pk) at (0,-6) {\code{frame\_peek()}\\đủ một frame chưa?};
+  \node[b, fill=red!10, minimum width=2.6cm] (x) at (-4.9,-8.3) {Đóng kết nối};
+  \node[b] (dp) at (0,-8.3) {\code{command\_dispatch()}\\phân loại theo \code{Type}};
+  % Cột phải: xử lý và chiều gửi
+  \node[b, fill=green!10] (js) at (6.6,-7.4) {\code{REQUEST}: đọc JSON,\\chạy \code{handle\_xxx()}};
+  \node[b, fill=orange!14] (fd) at (6.6,-9.2) {\code{FILE\_DATA}, \code{FILE\_END}:\\\code{transfer\_on\_frame()}, ghi ra đĩa};
+  \node[b] (eq) at (6.6,-5.4) {\code{frame\_enqueue()}\\thêm header 5 byte};
+  \node[buf] (sb) at (6.6,-3.6) {\code{send\_buf}\\128 KiB, giữ byte chưa gửi};
+  \node[b] (fl) at (6.6,-1.8) {\code{stream\_flush()}\\gọi \code{send()}};
+  \draw[->] (0,-0.53)--(rd) node[ng,midway,right] {đọc được};
+  \draw[->] (rd)--(rb); \draw[->] (rb)--(pk);
+  \draw[->] (pk)--(dp) node[ng,midway,right] {đủ};
+  \draw[->] (pk.west) -| (x.north) node[ng,pos=0.25,above] {header sai};
+  \draw[->] (pk.north west) -- ++(0,0.35) -| (-3.6,-1.8) -- (rd.west);
+  \node[ng, anchor=east] at (-3.7,-2.6) {chưa đủ:\\chờ nhận\\tiếp};
+  \draw[->] (dp.east) -- ++(0.75,0) |- (js.west);
+  \draw[->] (dp.east) -- ++(0.75,0) |- (fd.west);
+  \draw[->] (js)--(eq) node[ng,midway,right] {\code{RESPONSE}};
+  \draw[->] (fd.east) -- ++(0.45,0) |- (eq.east);
+  \node[ng, anchor=west] at (9.4,-7.4) {phản hồi\\khi hết file};
+  \draw[->] (eq)--(sb); \draw[->] (sb)--(fl) node[ng,midway,right] {ghi được};
+  \draw[->] (fl)--(6.6,-0.53);
+  \draw[->] (fl.west) -- ++(-0.6,0) |- (sb.west);
+  \node[ng, anchor=east] at (3.7,-2.7) {gửi được\\một phần:\\giữ lại};
+  \draw[->, dashed] (dp.south) -- ++(0,-0.75) -| (-7.1,-3.6) -- (rb.west);
+  \node[ng] at (-3.3,-9.95) {xong: \code{memmove()} dồn phần dư, xét frame kế tiếp};
+\end{tikzpicture}}
+\caption{Luồng nhận (bên trái) và gửi (bên phải) một bản tin trong server}
+\label{fig:luongframe}
+\end{figure}
 
-\begin{table}[H]
-\centering\small
-\caption{Tách hai frame 29 byte từ ba lần nhận}\label{tab:split}
-\begin{tabularx}{\linewidth}{@{}cccYc@{}}
-\toprule
-\textbf{Lần} & \textbf{Nhận} & \textbf{Trong bộ đệm} & \textbf{Kết quả của \code{frame\_peek()}} & \textbf{Còn dư} \\
-\midrule
-1 & 3 byte & 3 byte & Chưa đủ header, chờ tiếp & 3 byte \\
-2 & 40 byte & 43 byte & Đủ frame 1, lấy ra 29 byte; frame 2 chưa đủ & 14 byte \\
-3 & 15 byte & 29 byte & Đủ frame 2, lấy ra 29 byte & 0 byte \\
-\bottomrule
-\end{tabularx}
-\end{table}
+\textbf{Chiều nhận.} Các byte mới được nối vào cuối \code{recv\_buf}. Hàm \code{frame\_peek()} đọc 5 byte header để
+biết frame dài bao nhiêu. Nếu chưa đủ, server giữ nguyên các byte và chờ lần nhận sau. Nếu đủ,
+\code{command\_dispatch()} xử lý frame theo \code{Type}: lệnh JSON được chuyển tới hàm xử lý tương ứng, còn dữ liệu file
+được ghi ra đĩa. Sau đó, phần dư được dồn về đầu bộ đệm và server xét tiếp, vì phần dư có thể đã chứa sẵn frame kế tiếp.
 
-\textbf{Chiều gửi.} Hàm xử lý lệnh không gọi \code{send()} trực tiếp. \code{frame\_enqueue()} xếp cả frame vào
-\code{send\_buf}; khi \code{select()} báo socket ghi được, \code{stream\_flush()} mới gửi. Nếu \code{send()} chỉ nhận
-một phần, \code{send\_offset} tăng đúng số byte đã nhận và lượt sau gửi tiếp từ vị trí đó.
+Hình~\ref{fig:tachframe} minh họa hai lệnh \code{PING}, mỗi lệnh 29 byte, đến server qua ba lần \code{recv()}.
+Ranh giới của các lần nhận không trùng với ranh giới của frame, nhưng server vẫn tách đúng hai lệnh.
 
-\subsection{Phối hợp giữa các thành phần}
-\begin{table}[H]
-\centering\small
-\caption{Các hàm tham gia xử lý một frame}\label{tab:frameham}
-\begin{tabularx}{\linewidth}{@{}llY@{}}
-\toprule
-\textbf{Tệp} & \textbf{Hàm} & \textbf{Vai trò} \\
-\midrule
-\code{io/io\_multiplexing.c} & \code{receive\_data()} & Nhận byte từ socket vào \code{recv\_buf} \\
-\code{io/io\_multiplexing.c} & \code{dispatch\_buffer()} & Lặp: tách frame, giao xử lý, bỏ frame đã xong \\
-\code{protocol/frame.c} & \code{frame\_peek()} & Kiểm tra header, cho biết đã đủ frame chưa \\
-\code{protocol/command.c} & \code{command\_dispatch()} & Phân loại: JSON thì chạy lệnh, dữ liệu file thì chuyển cho phần upload \\
-\code{net/client.c} & \code{frame\_enqueue()} & Đóng gói phản hồi vào \code{send\_buf} \\
-\code{net/client.c} & \code{stream\_flush()} & Gửi dần \code{send\_buf} ra socket \\
-\bottomrule
-\end{tabularx}
-\end{table}
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\chuhinh, x=0.2cm, y=1cm]
+  \tikzset{f1/.style={fill=yellow!45}, f2/.style={fill=blue!15}, ng/.style={font=\chuhinhnho}}
+  \node[anchor=east] at (-1,0.3) {Client gửi};
+  \draw[f1] (0,0) rectangle (29,0.6); \draw[f2] (29,0) rectangle (58,0.6);
+  \node at (14.5,0.3) {frame 1: 29 byte}; \node at (43.5,0.3) {frame 2: 29 byte};
+  \foreach \a in {5,34} \draw (\a,0)--(\a,0.6);
+  \node[anchor=east] at (-1,-1) {\code{recv()} lần 1};
+  \draw[f1] (0,-1.3) rectangle (3,-0.7);
+  \node[ng,anchor=west] at (4,-1) {3 byte: chưa đủ header, giữ lại};
+  \node[anchor=east] at (-1,-2.1) {\code{recv()} lần 2};
+  \draw[f1] (0,-2.4) rectangle (29,-1.8); \draw[f2] (29,-2.4) rectangle (43,-1.8);
+  \draw[densely dashed] (3,-2.4)--(3,-1.8);
+  \node[ng] at (16,-2.1) {đủ frame 1, lấy ra xử lý}; \node[ng] at (36,-2.1) {dư 14 byte}; \node[ng,anchor=west] at (44,-2.1) {nhận thêm 40 byte};
+  \draw[->,thick] (36,-2.45) -- (7,-3.45);
+  \node[ng,anchor=west] at (26,-2.95) {\code{memmove()} dồn về đầu bộ đệm};
+  \node[anchor=east] at (-1,-3.8) {\code{recv()} lần 3};
+  \draw[f2] (0,-4.1) rectangle (29,-3.5); \draw[densely dashed] (14,-4.1)--(14,-3.5);
+  \node[ng] at (7,-3.8) {14 byte dư}; \node[ng] at (21.5,-3.8) {thêm 15 byte};
+  \node[ng,anchor=west] at (30,-3.8) {đủ frame 2, bộ đệm trống};
+\end{tikzpicture}}
+\caption{Tách hai frame từ ba lần nhận 3, 40 và 15 byte}
+\label{fig:tachframe}
+\end{figure}
 
-\code{frame\_peek()} chỉ làm việc trên bộ đệm, không biết tới socket hay lệnh, nên có thể kiểm thử riêng.
-Client dòng lệnh dùng chung tệp \code{frame.c} với server. Cầu nối Web viết bằng Python tuân theo cùng định dạng
-frame trong \code{web/tcp\_client.py}.
+\textbf{Chiều gửi.} Hàm xử lý lệnh không gọi \code{send()} trực tiếp mà xếp cả frame vào \code{send\_buf}. Khi socket
+sẵn sàng ghi, \code{stream\_flush()} mới gửi. Nếu \code{send()} chỉ nhận một phần, server ghi nhớ vị trí đã gửi trong
+\code{send\_offset} và gửi tiếp ở lượt sau, nên không mất và không gửi lặp byte nào.
 
 \subsection{Lý do lựa chọn giải pháp}
 \begin{itemize}
@@ -371,58 +407,29 @@ frame trong \code{web/tcp\_client.py}.
         \code{struct}, và thứ tự byte khác nhau giữa các máy.
 \end{itemize}
 
-\subsection{Xử lý ngoại lệ}
-Nguyên tắc: còn xác định được ranh giới frame thì giữ kết nối và trả mã lỗi; không còn xác định được thì đóng kết nối.
+\subsection{Xử lý bản tin lỗi}
+Server phân biệt hai trường hợp. Nếu vẫn biết frame kế tiếp bắt đầu ở đâu, server trả mã lỗi và giữ kết nối để client
+tiếp tục làm việc. Nếu không còn xác định được ranh giới, mọi byte phía sau đều không đáng tin nên server đóng kết nối
+(Bảng~\ref{tab:frameloi}).
 
 \begin{table}[H]
 \centering\small
-\caption{Các tình huống ngoại lệ khi truyền nhận frame}\label{tab:frameloi}
+\caption{Cách xử lý các bản tin lỗi}\label{tab:frameloi}
 \begin{tabularx}{\linewidth}{@{}YYl@{}}
 \toprule
 \textbf{Tình huống} & \textbf{Server xử lý} & \textbf{Kết nối} \\
 \midrule
-Mới nhận được một phần frame & Giữ trong \code{recv\_buf}, chờ nhận tiếp & Giữ \\
 JSON sai hoặc lệnh không có & Trả \code{BAD\_REQUEST} & Giữ \\
 Gửi dữ liệu file khi chưa bắt đầu upload & Trả \code{INVALID\_STATE} & Giữ \\
-\code{Type} ngoài 1--4, hoặc \code{Length} vượt giới hạn & Không thể tin các byte phía sau & Đóng \\
-Client gửi frame \code{RESPONSE} & Sai vai trò trong giao thức & Đóng \\
-\code{send()} hoặc \code{recv()} báo \code{EAGAIN} & Chờ lượt \code{select()} sau & Giữ \\
-\code{send()} hoặc \code{recv()} báo \code{EINTR} & Thử lại & Giữ \\
-Client ngắt giữa frame & Dọn bộ đệm, khóa và file tạm của client đó & Đóng \\
-Client nhận quá chậm, \code{send\_buf} gần đầy & Tạm ngừng đọc lệnh mới của client đó & Giữ \\
+\code{Type} ngoài 1--4, hoặc \code{Length} vượt giới hạn & Không đọc tiếp & Đóng \\
+Client gửi frame \code{RESPONSE} & Không đọc tiếp, vì chỉ server được gửi loại này & Đóng \\
+Client ngắt giữa frame & Bỏ phần đang nhận dở, dọn khóa và file tạm & Đóng \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\subsection{Khó khăn và cách giải quyết}
-\begin{itemize}
-  \item \textbf{Frame đã nằm trong bộ đệm nhưng không được xử lý.} Mỗi lượt server chỉ xử lý tối đa 16 frame của một
-        client để chia đều cho các client khác. Nếu client gửi dồn nhiều hơn, frame thứ 17 đã ở trong RAM, trong khi
-        \code{select()} chỉ báo khi có byte \emph{mới} từ mạng. Cách giải quyết: \code{has\_pending\_work()} kiểm tra
-        bộ đệm; còn frame đủ thì gọi \code{select()} với thời gian chờ bằng 0.
-  \item \textbf{Con trỏ nội dung bị ghi đè.} Để tránh sao chép, \code{Frame.payload} trỏ thẳng vào \code{recv\_buf}.
-        Nếu dồn bộ đệm trước khi xử lý lệnh, nội dung sẽ bị frame sau ghi đè. Cách giải quyết: luôn xử lý lệnh xong
-        rồi mới gọi \code{memmove()}.
-  \item \textbf{Frame nhỏ bị gửi trễ.} Thuật toán Nagle của TCP có thể giữ gói nhỏ lại để gom, làm việc truyền nhiều
-        file nhỏ chậm rõ rệt. Cách giải quyết: bật \code{TCP\_NODELAY} cho mỗi kết nối. Trong lần thử của nhóm, bộ kiểm thử
-        có 150 file nhỏ giảm từ 16 giây xuống 3 giây.
-\end{itemize}
-
-\subsection{Kiến thức môn học đã vận dụng}
-\begin{itemize}
-  \item TCP là dòng byte và cách chia bản tin bằng độ dài đặt ở đầu (length prefixing).
-  \item Thứ tự byte mạng: \code{htonl()} khi gửi, \code{ntohl()} khi nhận.
-  \item Gửi và nhận từng phần: luôn dùng giá trị trả về của \code{send()} và \code{recv()}.
-  \item Socket non-blocking, các mã \code{EAGAIN}, \code{EWOULDBLOCK}, \code{EINTR}, và ghép kênh bằng \code{select()} \cite{unp}.
-\end{itemize}
-
-\textbf{Kiểm chứng.} \code{tests/test\_frame.c} đưa vào từng độ dài từ 0 byte tới khi đủ một frame lớn nhất;
-\code{tests/test\_stream.c} ép \code{send()} chỉ gửi được một phần. Trong \code{tests/test\_day1.py}, client gửi lệnh
-\code{PING} từng byte một, rồi gửi liền 40 lệnh trong một lần, và cả hai trường hợp đều nhận đủ phản hồi.
-
 \section{Cài đặt giao tiếp Socket phía Server}\label{sec:socketserver}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 
 \subsection{Khởi tạo và tiếp nhận kết nối}
 \goiy{\code{socket()}, \code{bind()}, \code{listen()}, \code{accept()}, chế độ non-blocking.
@@ -450,7 +457,6 @@ Nguồn: \code{server/net/client.c}.}
 
 \section{Cơ chế tiếp nhận và điều phối lệnh}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{\code{command\_dispatch()} trong \code{server/protocol/command.c}: đọc JSON, kiểm tra đăng nhập,
 gọi hàm xử lý, ghi nhật ký, trả lời. Cách xử lý bản tin không hợp lệ.}
 
@@ -461,43 +467,36 @@ gọi hàm xử lý, ghi nhật ký, trả lời. Cách xử lý bản tin khôn
 \section{Phân hệ tài khoản và phiên}
 \subsection{Đăng ký tài khoản}\label{sec:dangky}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{Kiểm tra dữ liệu, trùng tên, băm mật khẩu PBKDF2-HMAC-SHA256 với salt ngẫu nhiên, tạo thư mục gốc
 trong cùng transaction. Nguồn: \code{server/auth/}. Ảnh: \code{picture/03-...png}.}
 
 \subsection{Hồ sơ và đổi mật khẩu}\label{sec:hoso}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{\code{GET\_PROFILE}, \code{UPDATE\_PROFILE}, \code{CHANGE\_PASSWORD}.}
 
 \subsection{Đăng nhập và quản lý phiên}\label{sec:phien}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{Phiên gắn với từng kết nối, từ chối lệnh khi chưa đăng nhập, giới hạn 5 lần sai, đăng xuất.
 Ảnh: \code{picture/04-...png}.}
 
 \section{Phân hệ quản lý file và thư mục}
 \subsection{Thao tác với file}\label{sec:thaotacfile}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{Đổi tên, xóa, sao chép, di chuyển theo Resource ID. Sao chép theo khúc 64 KiB để không chặn client khác.
 Nguồn: \code{server/resources/resource.c}, \code{server/copy/copy.c}. Ảnh: \code{picture/08-...png}.}
 
 \subsection{Thao tác với thư mục}\label{sec:thaotacthumuc}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{\code{LIST}, \code{CWD}, \code{MKDIR}; xóa và sao chép cả cây; chặn chuyển thư mục vào cây con của nó.
 Ảnh: \code{picture/09-...png}.}
 
 \subsection{Xử lý tranh chấp tài nguyên}\label{sec:tranhchap}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{Giảng viên đã lưu ý riêng phần này. Trả lời rõ: file đang được tải thì có xóa, sửa được không, ai bị từ chối
 và nhận mã lỗi gì. Bảng tổ hợp thao tác. Nguồn: \code{server/resources/locks.c}.}
 
 \section{Tìm kiếm file và lựa chọn tải xuống}\label{sec:timkiem}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{Tìm theo tên bằng SQLite, lọc theo quyền, phân trang, trả vị trí và File ID để tải.
 Nguồn: \code{server/resources/search.c}. Ảnh: \code{picture/10-...png}.}
 
@@ -524,7 +523,6 @@ Nguồn: \code{server/transfer/manifest.c}, \code{web/static/app.js}.}
 
 \section{Ghi nhật ký hoạt động}\label{sec:nhatky}
 \nguoithuchien{Nguyễn Duy Hưng}
-\sauy
 \goiy{Ghi những gì, khi nào, và những gì không bao giờ được ghi (mật khẩu, nội dung file). Vài dòng nhật ký ví dụ.
 Ảnh: \code{picture/11-...png}.}
 
