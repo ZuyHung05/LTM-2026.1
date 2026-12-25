@@ -1,7 +1,16 @@
+/*
+ * Vòng lặp chính của server: một luồng duy nhất phục vụ nhiều client bằng select().
+ *
+ * Mỗi client có hai bộ đệm trong RAM. Mỗi lượt lặp:
+ *   1. Tách frame đã đủ trong recv_buf và chạy lệnh (câu trả lời được xếp vào send_buf).
+ *   2. Hỏi select(): socket nào đọc được, socket nào ghi được?
+ *   3. Ghi được thì gửi send_buf, đọc được thì nhận thêm vào recv_buf.
+ *
+ * Socket đều là non-blocking nên không lời gọi nào làm cả server phải đứng chờ một client.
+ */
 #include "io_multiplexing.h"
 #include "../copy/copy.h"
 #include "../net/client.h"
-#include "../net/stream.h"
 #include "../protocol/command.h"
 #include "../transfer/transfer.h"
 #include <errno.h>
@@ -34,6 +43,7 @@ static void handle_stop(int sig) {
  * @return 0 nếu thành công; -1 nếu `fcntl(F_GETFL/F_SETFL)` thất bại.
  */
 int set_nonblocking(int fd) {
+    /* Đọc các cờ hiện có rồi thêm O_NONBLOCK, để không làm mất các cờ khác. */
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
         return -1;
@@ -63,7 +73,7 @@ static int dispatch_buffer(Client *c) {
             return -1;
         }
         if (st == FRAME_INCOMPLETE) {
-            break;
+            break; /* Mới nhận được một phần frame -> chờ recv() thêm. */
         }
 
         /* Gọi command_dispatch TRƯỚC khi memmove vì f.payload đang trỏ vào c->recv_buf. */
@@ -71,6 +81,7 @@ static int dispatch_buffer(Client *c) {
             return -1;
         }
 
+        /* Bỏ frame vừa xử lý, kéo các byte phía sau (thuộc frame kế tiếp) về đầu bộ đệm. */
         c->recv_len -= consumed;
         memmove(c->recv_buf, c->recv_buf + consumed, c->recv_len);
     }
@@ -87,9 +98,18 @@ static int run_copy(Client *c) {
     int done = 0;
     int64_t created_id = 0;
     Result r = copy_step(c, &done, &created_id);
-    if (r == RESULT_OK && !done) return 0;
+    if (r == RESULT_OK && !done) {
+        return 0; /* Còn dữ liệu, lượt sau làm tiếp. */
+    }
+
+    /* Xong hoặc lỗi: thành công thì ghi audit ID bản mới, lỗi thì ghi ID nguồn. */
+    int64_t audit_id = c->copy_source_id;
+    if (r == RESULT_OK) {
+        audit_id = created_id;
+    }
     copy_cleanup(c);
-    return command_copy_finished(c, r, created_id);
+    c->copy_source_id = 0;
+    return command_finish(c, "COPY", r, audit_id);
 }
 
 /**
@@ -128,6 +148,7 @@ static void accept_client(int listener) {
  * @return 0 nếu đọc được dữ liệu hoặc tạm `EINTR`/`EAGAIN`; -1 nếu EOF (`n == 0`) hoặc lỗi socket.
  */
 static int receive_data(Client *c) {
+    /* recv() trả số byte nhận được, có thể ít hơn một frame hoặc chứa nhiều frame. */
     ssize_t n = recv(c->fd, c->recv_buf + c->recv_len, BUFFER_CAP - c->recv_len, 0);
     if (n > 0) {
         c->recv_len += (size_t)n;
@@ -145,6 +166,7 @@ static int receive_data(Client *c) {
  */
 static int send_data(Client *c) {
     if (stream_flush(c) < 0) return -1;
+    /* Đang download và còn đủ chỗ cho một khúc nữa thì đọc tiếp từ đĩa. */
     if (transfer_wants_writable(c) && stream_capacity(c) >= HEADER_SIZE + DATA_MAX)
         return transfer_on_writable(c);
     return 0;
@@ -163,10 +185,11 @@ static int send_data(Client *c) {
 int run_server_loop(int listener) {
     signal(SIGINT, handle_stop);
     signal(SIGTERM, handle_stop);
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); /* Gửi vào socket đã đóng thì chỉ nhận lỗi, không chết cả server. */
     stopped = 0;
 
     while (!stopped) {
+        /* select() sửa hai tập này, nên mỗi lượt phải dựng lại từ đầu. */
         fd_set reads, writes;
         FD_ZERO(&reads);
         FD_ZERO(&writes);
@@ -174,40 +197,90 @@ int run_server_loop(int listener) {
         int maxfd = listener;
         int has_work = 0;
 
-        /* 1. Làm việc đang có trong RAM, rồi đăng ký socket cần theo dõi. */
+        /* 1. Xử lý công việc đang có trong RAM và đăng ký từng client vào tập select(). */
         for (int i = 0; i < MAX_CLIENTS; ++i) {
             Client *c = &clients[i];
-            if (c->fd < 0) continue;
-            if ((c->copy_job != NULL && run_copy(c) < 0) || dispatch_buffer(c) < 0) {
+            if (c->fd < 0) {
+                continue;
+            }
+
+            /* 1a. Nếu client đang chạy COPY lớn, copy thêm 1 bước nhỏ rồi nhường CPU. */
+            if (c->copy_job != NULL) {
+                if (run_copy(c) < 0) {
+                    client_remove(i);
+                    continue;
+                }
+            }
+
+            /* 1b. Tách và xử lý các frame TLP đã nhận đủ trong recv_buf. */
+            if (dispatch_buffer(c) < 0) {
                 client_remove(i);
                 continue;
             }
-            if (has_pending_work(c)) has_work = 1;
-            if (c->recv_len < BUFFER_CAP && stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX)
+
+            /* 1c. Nếu vẫn còn việc trong RAM (copy chưa xong hoặc còn frame chờ) thì select() không ngủ. */
+            if (has_pending_work(c)) {
+                has_work = 1;
+            }
+
+            /* 1d. Chỉ đăng ký đọc khi recv_buf còn chỗ VÀ send_buf đủ chỗ cho 1 RESPONSE (backpressure). */
+            int recv_has_space = (c->recv_len < BUFFER_CAP);
+            int send_has_space = (stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX);
+            if (recv_has_space && send_has_space) {
                 FD_SET(c->fd, &reads);
-            if (c->send_len > 0 || transfer_wants_writable(c)) FD_SET(c->fd, &writes);
-            if (c->fd > maxfd) maxfd = c->fd;
+            }
+
+            /* 1e. Chỉ đăng ký ghi khi có dữ liệu chờ gửi hoặc đang download (tránh CPU 100%). */
+            int need_send = (c->send_len > 0 || transfer_wants_writable(c));
+            if (need_send) {
+                FD_SET(c->fd, &writes);
+            }
+
+            if (c->fd > maxfd) {
+                maxfd = c->fd;
+            }
         }
 
         /* 2. Chờ sự kiện: còn việc thì không ngủ, hết việc thì ngủ tối đa 200 ms. */
-        struct timeval tv = {0, has_work ? 0 : 200000};
+        struct timeval tv = {0, 200000};
+        if (has_work) {
+            tv.tv_usec = 0;
+        }
         if (select(maxfd + 1, &reads, &writes, NULL, &tv) < 0) {
             if (errno == EINTR) continue;
             perror("select");
             break;
         }
 
-        /* 3. Phục vụ client cũ trước, nhận client mới sau. */
+        /* 3. Phục vụ client đang kết nối trước, nhận kết nối mới sau. */
         for (int i = 0; i < MAX_CLIENTS; ++i) {
             Client *c = &clients[i];
-            if (c->fd < 0) continue;
-            if ((FD_ISSET(c->fd, &writes) && send_data(c) < 0) ||
-                (FD_ISSET(c->fd, &reads) && receive_data(c) < 0))
-                client_remove(i);
+            if (c->fd < 0) {
+                continue;
+            }
+
+            /* 3a. Ưu tiên xả send_buf (và nạp tiếp khúc download) trước. */
+            if (FD_ISSET(c->fd, &writes)) {
+                if (send_data(c) < 0) {
+                    client_remove(i);
+                    continue;
+                }
+            }
+
+            /* 3b. Đọc thêm byte mới từ socket vào cuối recv_buf (sẽ tách frame ở đầu lượt sau). */
+            if (FD_ISSET(c->fd, &reads)) {
+                if (receive_data(c) < 0) {
+                    client_remove(i);
+                    continue;
+                }
+            }
         }
         if (FD_ISSET(listener, &reads)) accept_client(listener);
     }
 
     for (int i = 0; i < MAX_CLIENTS; ++i) client_remove(i);
-    return stopped ? 0 : -1;
+    if (stopped) {
+        return 0;
+    }
+    return -1;
 }

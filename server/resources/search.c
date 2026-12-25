@@ -1,98 +1,247 @@
+/*
+ * Tìm kiếm: SEARCH, LIST_SHARED, LIST_PUBLIC.
+ *
+ * Ba lệnh chỉ khác nhau ở câu SQL chọn ứng viên. Phần còn lại (lọc quyền, dựng đường dẫn,
+ * phân trang) giống nhau và nằm trong read_page().
+ */
 #include "search.h"
 #include "../database/db.h"
-#include <sqlite3.h>
+#include "../permissions/acl.h"
+#include "../protocol/command.h"
+#include "resource.h"
 #include <string.h>
 
+#define PATH_SIZE 1024
+
 /**
- * @brief Chuyển từ khóa tìm kiếm thành mẫu SQLite `LIKE` literal (escape `%`, `_`, `\`).
+ * @brief Dựng đường dẫn hiển thị như "/tailieu/ltm/bai1.pdf" bằng cách đi ngược lên các thư mục cha.
  *
- * @param[in]  query  Chuỗi cần tìm (độ dài 1..255 byte).
- * @param[out] out    Bộ đệm 514 byte nhận mẫu `%...%` đã escape (thuộc caller).
- * @return RESULT_OK nếu hợp lệ; BAD_REQUEST nếu độ dài ngoài 1..255.
+ * Gặp mục người khác chia sẻ thì dừng, để không lộ tên các thư mục riêng tư phía trên của họ.
+ *
+ * @param[in]  item     Mục cần dựng đường dẫn.
+ * @param[in]  user_id  Người đang tìm.
+ * @param[out] out      Nhận đường dẫn; quá dài thì phần đầu được thay bằng "/...".
+ * @return RESULT_OK hoặc lỗi đọc DB.
  */
-static Result like_pattern(const char *query, char out[514]) {
-    size_t n = strlen(query);
-    if (n < 1 || n > 255) return BAD_REQUEST;
-    size_t pos = 0;
-    out[pos++] = '%';
-    for (size_t i = 0; i < n; ++i) {
-        if (query[i] == '%' || query[i] == '_' || query[i] == '\\') out[pos++] = '\\';
-        out[pos++] = query[i];
+static Result logical_path(const Resource *item, int64_t user_id, char out[PATH_SIZE]) {
+    out[0] = '\0';
+    Resource current = *item;
+    while (current.parent_id > 0) { /* Thư mục root không hiện trong đường dẫn. */
+        size_t name_len = strlen(current.name);
+        size_t old_len = strlen(out);
+
+        /* 1. Không đủ chỗ: giữ phần cuối, thay mọi thứ phía trên bằng "/...". */
+        if (name_len + old_len + 2 > PATH_SIZE - 4) {
+            memmove(out + 4, out, old_len + 1);
+            memcpy(out, "/...", 4);
+            return RESULT_OK;
+        }
+
+        /* 2. Đẩy chuỗi cũ sang phải rồi chèn "/ten" vào đầu. +1 để mang theo ký tự '\0'. */
+        memmove(out + name_len + 1, out, old_len + 1);
+        out[0] = '/';
+        memcpy(out + 1, current.name, name_len);
+
+        /* 3. Đây là mục người khác chia sẻ: không đi lên nữa. */
+        if (current.owner_id != user_id && current.visibility != PRIVATE) {
+            return RESULT_OK;
+        }
+        Result r = resource_get(current.parent_id, &current);
+        if (r != RESULT_OK) {
+            return r;
+        }
     }
-    out[pos++] = '%';
-    out[pos] = '\0';
     return RESULT_OK;
 }
 
 /**
- * @brief Truy vấn một trang ứng viên cho SEARCH, LIST_SHARED hoặc LIST_PUBLIC theo cursor.
+ * @brief Đưa một ứng viên vào kết quả nếu người dùng có quyền xem.
  *
- * Dùng kỹ thuật `LIMIT limit + 1` để biết còn trang sau; `*next_after_id` ghi ID ứng viên cuối
- * đã xét (kể cả khi bị callback bỏ qua do ACL) hoặc 0 nếu đã quét hết.
- *
- * @param[in]     mode           Chế độ tìm (`SEARCH_NAME`, `SEARCH_SHARED`, `SEARCH_PUBLIC`).
- * @param[in]     user_id        ID người dùng đang tìm (dùng cho `SEARCH_SHARED`).
- * @param[in]     query          Từ khóa tìm kiếm (chỉ dùng khi `SEARCH_NAME`).
- * @param[in]     after_id       Con trỏ ID bắt đầu (chỉ lấy `id > after_id`).
- * @param[in]     limit          Số ứng viên tối đa xét trong trang (1..50).
- * @param[in]     visit          Callback xử lý và lọc từng ứng viên.
- * @param[in,out] context        Ngữ cảnh truyền thẳng vào `visit`.
- * @param[out]    next_after_id  Nhận cursor cho trang tiếp theo hoặc 0 nếu hết (thuộc caller).
- * @return RESULT_OK nếu hoàn tất trang; BAD_REQUEST nếu tham số sai; IO_ERROR hoặc mã lỗi từ `visit`.
+ * @param[in]     user_id  Người đang tìm.
+ * @param[in]     id       ID ứng viên.
+ * @param[in]     owner    Username của chủ sở hữu.
+ * @param[in,out] items    Mảng JSON kết quả.
+ * @return RESULT_OK (kể cả khi bỏ qua vì không có quyền) hoặc lỗi đọc DB.
  */
-Result resource_search(SearchMode mode, int64_t user_id, const char *query,
-                       int64_t after_id, int limit, SearchVisit visit, void *context,
-                       int64_t *next_after_id) {
-    if (next_after_id == NULL || visit == NULL || limit < 1 || limit > 50 || after_id < 0)
+static Result add_result(int64_t user_id, int64_t id, const char *owner, cJSON *items) {
+    Resource item;
+    Result r = resource_get(id, &item);
+    if (r != RESULT_OK) {
+        return r;
+    }
+
+    /* 1. Không có quyền thì lặng lẽ bỏ qua, không để lộ là mục này tồn tại. */
+    Action action = ACTION_READ;
+    if (item.kind == RESOURCE_DIR) {
+        action = ACTION_LIST;
+    }
+    r = acl_can(user_id, id, action);
+    if (r == FORBIDDEN) {
+        return RESULT_OK;
+    }
+    if (r != RESULT_OK) {
+        return r;
+    }
+
+    /* 2. Lấy đường dẫn và quyền của người đang xem. */
+    char path[PATH_SIZE];
+    r = logical_path(&item, user_id, path);
+    if (r != RESULT_OK) {
+        return r;
+    }
+    int permissions = 0;
+    r = resource_permissions(user_id, &item, &permissions);
+    if (r != RESULT_OK) {
+        return r;
+    }
+
+    /* 3. Mục người khác chia sẻ: giấu luôn ID thư mục cha của họ. */
+    if (item.owner_id != user_id && item.visibility != PRIVATE) {
+        item.parent_id = 0;
+    }
+    cJSON *obj = resource_json(&item, permissions);
+    cJSON_AddStringToObject(obj, "owner", owner);
+    cJSON_AddStringToObject(obj, "logical_path", path);
+    cJSON_AddItemToArray(items, obj);
+    return RESULT_OK;
+}
+
+/**
+ * @brief Chạy câu SQL tìm ứng viên và trả một trang kết quả.
+ *
+ * Câu SQL phải trả hai cột (id, username của chủ) và dùng `?2` cho after_id, `?3` cho số dòng.
+ *
+ * @param[in]  c     Kết nối đã đăng nhập.
+ * @param[in]  args  Tham số `{limit?, after_id?}`.
+ * @param[in]  stmt  Câu lệnh đã bind `?1`; hàm luôn tự finalize. Có thể NULL nếu prepare lỗi.
+ * @param[out] data  Nhận `{items, next_after_id}`.
+ * @return RESULT_OK, BAD_REQUEST nếu tham số trang sai, hoặc lỗi đọc DB.
+ */
+static Result read_page(Client *c, const cJSON *args, sqlite3_stmt *stmt, cJSON **data) {
+    if (stmt == NULL) {
+        return IO_ERROR;
+    }
+
+    /* 1. Xin dư một dòng (limit + 1) để biết còn trang sau hay không. */
+    int limit = 0;
+    int64_t after_id = 0;
+    if (!page_args(args, 50, &limit, &after_id)) {
+        sqlite3_finalize(stmt);
         return BAD_REQUEST;
-    *next_after_id = 0;
-
-    const char *sql_name = "SELECT id FROM resources WHERE parent_id IS NOT NULL "
-                           "AND name LIKE ? ESCAPE '\\' AND id>? ORDER BY id LIMIT ?";
-    const char *sql_shared = "SELECT r.id FROM resources r JOIN acl a ON a.resource_id=r.id "
-                             "WHERE r.parent_id IS NOT NULL AND r.visibility='SHARED' "
-                             "AND r.owner_id<>? AND a.user_id=? AND r.id>? "
-                             "ORDER BY r.id LIMIT ?";
-    const char *sql_public = "SELECT id FROM resources WHERE parent_id IS NOT NULL "
-                             "AND visibility='PUBLIC' AND id>? ORDER BY id LIMIT ?";
-    const char *sql = sql_name;
-    if (mode == SEARCH_SHARED) sql = sql_shared;
-    if (mode == SEARCH_PUBLIC) sql = sql_public;
-    if (mode != SEARCH_NAME && mode != SEARCH_SHARED && mode != SEARCH_PUBLIC) return BAD_REQUEST;
-
-    char pattern[514];
-    if (mode == SEARCH_NAME) {
-        Result r = like_pattern(query, pattern);
-        if (r != RESULT_OK) return r;
     }
+    sqlite3_bind_int64(stmt, 2, after_id);
+    sqlite3_bind_int(stmt, 3, limit + 1);
 
-    sqlite3_stmt *stmt = db_prepare(sql);
-    if (stmt == NULL) return IO_ERROR;
-    int col = 1;
-    if (mode == SEARCH_NAME) sqlite3_bind_text(stmt, col++, pattern, -1, SQLITE_TRANSIENT);
-    if (mode == SEARCH_SHARED) {
-        sqlite3_bind_int64(stmt, col++, user_id);
-        sqlite3_bind_int64(stmt, col++, user_id);
-    }
-    sqlite3_bind_int64(stmt, col++, after_id);
-    sqlite3_bind_int(stmt, col, limit + 1);
-
+    /* 2. Xét từng ứng viên. count đếm cả mục bị bỏ qua, nên một trang có thể ít hơn limit mục. */
+    *data = cJSON_CreateObject();
+    cJSON *items = cJSON_AddArrayToObject(*data, "items");
     Result r = RESULT_OK;
+    int64_t last_id = 0;
     int count = 0;
-    int step;
-    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (count == limit) break;
-        int64_t id = sqlite3_column_int64(stmt, 0);
-        Resource item;
-        r = resource_get(id, &item);
-        if (r != RESULT_OK) break;
-        r = visit(&item, context);
-        if (r != RESULT_OK) break;
-        *next_after_id = id;
+    int step = sqlite3_step(stmt);
+    while (r == RESULT_OK && step == SQLITE_ROW && count < limit) {
+        last_id = sqlite3_column_int64(stmt, 0);
+        r = add_result(c->user_id, last_id, (const char *)sqlite3_column_text(stmt, 1), items);
         count++;
+        step = sqlite3_step(stmt);
     }
-    if (r == RESULT_OK && step == SQLITE_DONE) *next_after_id = 0;
-    if (r == RESULT_OK && step != SQLITE_DONE && step != SQLITE_ROW) r = IO_ERROR;
     sqlite3_finalize(stmt);
-    return r;
+    if (r != RESULT_OK) {
+        return r;
+    }
+
+    /* 3. DONE: đã hết, không còn trang sau. ROW: đang đứng ở dòng dư, còn trang sau. */
+    if (step == SQLITE_DONE) {
+        last_id = 0;
+    } else if (step != SQLITE_ROW) {
+        return IO_ERROR;
+    }
+    add_next_cursor(*data, last_id);
+    return RESULT_OK;
+}
+
+/**
+ * @brief SEARCH {query, limit?, after_id?}: tìm mục có tên chứa `query`.
+ *
+ * @param[in]  c     Kết nối gửi lệnh.
+ * @param[in]  args  Tham số của lệnh.
+ * @param[out] data  Nhận `{items, next_after_id}`.
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST hoặc IO_ERROR.
+ */
+Result handle_search(Client *c, const cJSON *args, cJSON **data) {
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
+    const char *query = json_text(args, "query");
+    if (query == NULL || strlen(query) < 1 || strlen(query) > 255) {
+        return BAD_REQUEST;
+    }
+
+    /* 1. Đổi từ khóa thành mẫu LIKE "%tukhoa%". Trong LIKE, % và _ là ký tự đại diện, nên nếu
+     *    người dùng gõ chúng thì phải thêm dấu \ phía trước để tìm đúng ký tự đó. */
+    char pattern[2 * 255 + 3]; /* Xấu nhất: mọi ký tự đều thêm \, cộng hai dấu % và '\0'. */
+    size_t pos = 0;
+    pattern[pos++] = '%';
+    for (size_t i = 0; query[i] != '\0'; ++i) {
+        if (query[i] == '%' || query[i] == '_' || query[i] == '\\') {
+            pattern[pos++] = '\\';
+        }
+        pattern[pos++] = query[i];
+    }
+    pattern[pos++] = '%';
+    pattern[pos] = '\0';
+
+    /* 2. Tìm trong mọi tài nguyên; read_page() sẽ bỏ những mục người dùng không có quyền xem. */
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r "
+                                    "JOIN users u ON u.id = r.owner_id "
+                                    "WHERE r.parent_id IS NOT NULL AND r.name LIKE ?1 ESCAPE '\\' "
+                                    "AND r.id > ?2 ORDER BY r.id LIMIT ?3");
+    if (stmt != NULL) {
+        sqlite3_bind_text(stmt, 1, pattern, -1, SQLITE_TRANSIENT);
+    }
+    return read_page(c, args, stmt, data);
+}
+
+/**
+ * @brief LIST_SHARED {limit?, after_id?}: các mục người khác chia sẻ trực tiếp cho mình.
+ *
+ * @param[in]  c     Kết nối gửi lệnh.
+ * @param[in]  args  Tham số của lệnh.
+ * @param[out] data  Nhận `{items, next_after_id}`.
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST hoặc IO_ERROR.
+ */
+Result handle_list_shared(Client *c, const cJSON *args, cJSON **data) {
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
+    /* Mục được chia sẻ cho mình là mục có một dòng trong bảng acl với user_id của mình. */
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r "
+                                    "JOIN users u ON u.id = r.owner_id "
+                                    "JOIN acl a ON a.resource_id = r.id AND a.user_id = ?1 "
+                                    "WHERE r.parent_id IS NOT NULL AND r.visibility = 'SHARED' "
+                                    "AND r.owner_id <> ?1 AND r.id > ?2 ORDER BY r.id LIMIT ?3");
+    if (stmt != NULL) {
+        sqlite3_bind_int64(stmt, 1, c->user_id);
+    }
+    return read_page(c, args, stmt, data);
+}
+
+/**
+ * @brief LIST_PUBLIC {limit?, after_id?}: mọi mục PUBLIC trên server.
+ *
+ * @param[in]  c     Kết nối gửi lệnh.
+ * @param[in]  args  Tham số của lệnh.
+ * @param[out] data  Nhận `{items, next_after_id}`.
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST hoặc IO_ERROR.
+ */
+Result handle_list_public(Client *c, const cJSON *args, cJSON **data) {
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
+    /* Câu này không cần ?1, vẫn giữ ?2 và ?3 để read_page() bind giống hai lệnh kia. */
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r "
+                                    "JOIN users u ON u.id = r.owner_id "
+                                    "WHERE r.parent_id IS NOT NULL AND r.visibility = 'PUBLIC' "
+                                    "AND r.id > ?2 ORDER BY r.id LIMIT ?3");
+    return read_page(c, args, stmt, data);
 }

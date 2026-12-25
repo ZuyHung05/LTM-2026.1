@@ -1,4 +1,4 @@
-#include "../server/net/stream.h"
+#include "../server/net/client.h"
 #include "../server/protocol/frame.h"
 #include <assert.h>
 #include <errno.h>
