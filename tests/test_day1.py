@@ -982,7 +982,10 @@ class ServerTest(unittest.TestCase):
             seen = []
             cursor = 0
             while True:
-                args = {} if cursor == 0 else {'after_id':cursor}
+                if cursor == 0:
+                    args = {}
+                else:
+                    args = {'after_id': cursor}
                 res = self.request(c, 'LIST', args)
                 self.assertEqual(res['code'], 'OK')
                 seen.extend(item['name'] for item in res['data']['items'])

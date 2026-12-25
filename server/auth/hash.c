@@ -44,5 +44,8 @@ int password_verify(const char *password, size_t length, const uint8_t salt[SALT
                           HASH_LEN, candidate) != 1) {
         return -1;
     }
-    return (memcmp(candidate, hash, HASH_LEN) == 0) ? 1 : 0;
+    if (memcmp(candidate, hash, HASH_LEN) == 0) {
+        return 1;
+    }
+    return 0;
 }

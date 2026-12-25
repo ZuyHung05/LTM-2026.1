@@ -7,7 +7,6 @@
 #include "../server/resources/locks.h"
 #include "../server/resources/resource.h"
 #include "../server/resources/storage.h"
-#include "../server/utils/audit.h"
 #include <assert.h>
 #include <netinet/in.h>
 #include <openssl/sha.h>
@@ -62,6 +61,16 @@ static int64_t create_file(int64_t parent, const char *name, const void *bytes, 
     assert(sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
     return sqlite3_last_insert_rowid(db_handle());
+}
+
+/* Xóa một mục cùng mọi thứ bên trong, bằng đúng các hàm mà lệnh DELETE dùng. */
+static Result delete_item(int64_t id) {
+    TreeSnapshot *tree = malloc(sizeof(*tree));
+    assert(tree != NULL);
+    Result r = tree_snapshot(id, tree);
+    if (r == RESULT_OK) r = resource_delete_tree(tree);
+    free(tree);
+    return r;
 }
 
 /* Kiểm thử cốt lõi Ngày 4: MOVE + cycle, BUSY, COPY file (binary, 0B, sai hash), DELETE và audit. */
@@ -138,7 +147,7 @@ int main(void) {
     assert(copied.size == sizeof(payload) && strcmp(copied.sha256, moved.sha256) == 0);
     /* RESPONSE không còn chỗ sau COMMIT: bản copy và audit OK vẫn được giữ. */
     client->send_len = BUFFER_CAP;
-    assert(command_copy_finished(client, RESULT_OK, copy_id) == -1);
+    assert(command_finish(client, "COPY", RESULT_OK, copy_id) == -1);
     client->send_len = 0;
     assert(resource_get(copy_id, &copied) == RESULT_OK);
     sqlite3_stmt *audit_copy = NULL;
@@ -177,7 +186,7 @@ int main(void) {
     sqlite3_finalize(no_copy);
     assert(resource_reserve_name(io_error_dir, "binary", 2) == RESULT_OK);
     reservation_release(io_error_dir, "binary", 2);
-    assert(resource_delete(io_error_dir) == RESULT_OK);
+    assert(delete_item(io_error_dir) == RESULT_OK);
 
     /* Ngắt slot giữa COPY phải nhả khóa/đặt chỗ, không publish file dở. */
     int64_t abort_dir = 0;
@@ -200,7 +209,7 @@ int main(void) {
     sqlite3_bind_int64(check, 1, abort_dir);
     assert(sqlite3_step(check) == SQLITE_ROW && sqlite3_column_int(check, 0) == 0);
     sqlite3_finalize(check);
-    assert(resource_delete(abort_dir) == RESULT_OK);
+    assert(delete_item(abort_dir) == RESULT_OK);
     client->authenticated = 1;
     client->user_id = 1;
     client->root_id = 1;
@@ -223,8 +232,8 @@ int main(void) {
         assert(copy_step(client, &done, &empty_copy) == RESULT_OK);
     }
     copy_cleanup(client);
-    assert(resource_delete(empty_copy) == RESULT_OK);
-    assert(resource_delete(empty_id) == RESULT_OK);
+    assert(delete_item(empty_copy) == RESULT_OK);
+    assert(delete_item(empty_id) == RESULT_OK);
 
     /* Copy file có SHA-256 sai -> INTEGRITY_ERROR và nhả lock/reservation. */
     char wrong_key[65];
@@ -245,7 +254,7 @@ int main(void) {
     copy_cleanup(client);
     assert(resource_reserve_name(1, "wrong-hash", 2) == RESULT_OK);
     reservation_release(1, "wrong-hash", 2);
-    assert(resource_delete(wrong_id) == RESULT_OK);
+    assert(delete_item(wrong_id) == RESULT_OK);
 
     /* Blob nguồn là thư mục: fopen/fread lỗi, COPY không tạo metadata đích. */
     char read_key[65];
@@ -264,19 +273,18 @@ int main(void) {
     assert(resource_reserve_name(1, "read-error", 2) == RESULT_OK);
     reservation_release(1, "read-error", 2);
     assert(rmdir(read_path) == 0);
-    assert(resource_delete(read_id) == RESULT_OK);
+    assert(delete_item(read_id) == RESULT_OK);
 
-    /* 3. DELETE file/thư mục rỗng, chặn xóa root & thư mục còn con, kiểm tra audit_log. */
-    assert(resource_delete(copy_id) == RESULT_OK);
+    /* 3. DELETE file/thư mục rỗng, chặn xóa root, kiểm tra audit_log. */
+    assert(delete_item(copy_id) == RESULT_OK);
     assert(storage_open_blob(original_key, &blob) == RESULT_OK); /* Bản gốc vẫn nguyên vẹn. */
     assert(fclose(blob) == 0);
 
-    assert(resource_delete(folder) == CONFLICT); /* Còn file `source` bên trong. */
     assert(resource_move(source, 1) == RESULT_OK);
-    assert(resource_delete(folder) == RESULT_OK);
-    assert(resource_delete(1) == FORBIDDEN); /* Cấm xóa root. */
+    assert(delete_item(folder) == RESULT_OK);
+    assert(delete_item(1) == FORBIDDEN); /* Cấm xóa root. */
 
-    assert(audit_log(1, "DELETE", copy_id, "OK", NULL) == RESULT_OK);
+    assert(audit_log(1, "DELETE", copy_id, RESULT_OK, NULL) == RESULT_OK);
     sqlite3_stmt *stmt = NULL;
     assert(sqlite3_prepare_v2(
                db_handle(), "SELECT count(*) FROM audit_logs WHERE action='DELETE' AND result='OK'",
@@ -284,7 +292,7 @@ int main(void) {
     assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == 1);
     sqlite3_finalize(stmt);
 
-    assert(resource_delete(source) == RESULT_OK);
+    assert(delete_item(source) == RESULT_OK);
 
     /* SIGUSR1 ngắt select(); loop phải tiếp tục đến SIGTERM rồi thoát mã 0. */
     int listener = socket(AF_INET, SOCK_STREAM, 0);

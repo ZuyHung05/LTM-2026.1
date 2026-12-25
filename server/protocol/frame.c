@@ -42,7 +42,10 @@ FrameParseResult frame_peek(const uint8_t *buf, size_t len, Frame *out, size_t *
     if (type < REQUEST || type > FILE_END) {
         return FRAME_INVALID;
     }
-    uint32_t max_len = (type == FILE_DATA) ? DATA_MAX : CONTROL_MAX;
+    uint32_t max_len = CONTROL_MAX;
+    if (type == FILE_DATA) {
+        max_len = DATA_MAX;
+    }
     if (payload_len > max_len) {
         return FRAME_INVALID;
     }

@@ -20,13 +20,15 @@ Tốc độ, tính tổng quát và khả năng mở rộng chỉ xét khi requi
 **Tự kiểm trước khi báo xong:**
 - [ ] Mỗi hàm làm một việc, handler dài khoảng 60 dòng trở xuống, lồng tối đa khoảng 3 cấp.
 - [ ] Không có tham số, `struct`, macro hay hàm bọc "để dành sau này".
-- [ ] Không dùng con trỏ hàm, macro sinh code hoặc bảng lệnh thay cho chuỗi `if / else if` dễ đọc. Callback đã có (`ResourceVisit`, `SearchVisit`) thì giữ, không thêm kiểu mới.
+- [ ] Không dùng con trỏ hàm, macro sinh code hoặc bảng lệnh thay cho chuỗi `if / else if` dễ đọc. Muốn duyệt nhiều dòng thì viết thẳng vòng `while (step == SQLITE_ROW)`, không dùng callback.
+- [ ] Hiểu một lệnh chỉ cần mở **một file nghiệp vụ**: câu SQL nằm ngay trong handler hoặc trong hàm đứng sát phía trên.
+- [ ] Không kiểm tra lại điều mà hàm gọi nó đã kiểm.
 - [ ] Không sửa file ngoài phạm vi task.
 - [ ] Giải thích được mỗi nhánh `if` bằng một câu, gắn với requirement hoặc một lỗi có thể xảy ra thật.
 
 Việc còn lại và thứ tự thực hiện nằm ở `docs/PLAN_FINAL.md` (file chỉ có trên máy, không được Git theo dõi).
 
-## 1. Nguyên tắc cốt lõi: Bám sát Req — Code C mạch lạc, tách lớp rõ ràng
+## 1. Nguyên tắc cốt lõi: Bám sát Req — Code C mạch lạc, chia file theo chức năng
 - Trước khi làm bất kỳ task nào, đọc kỹ đúng yêu cầu của ngày đó trong `IT4062_Nhom6_File_Server_Plan_10_ngay.md` (và `docs/requirement.txt`) và **chỉ triển khai đúng những gì yêu cầu**.
 - Ưu tiên code **đơn giản, thẳng mạch, dễ đọc, dễ giải thích khi vấn đáp** (phong cách bài tập lớn môn Lập trình mạng). Tuyệt đối không "bánh vẽ", không tự mở rộng thành server production.
 - Ưu tiên dùng thẳng thư viện/API có sẵn: POSIX socket (`select`, `fcntl`), SQLite C API (`prepare`/`bind`/`step`/`finalize`), OpenSSL (`RAND_bytes`, `PKCS5_PBKDF2_HMAC`, `EVP_sha256`), `cJSON` (`cJSON_Parse`, `cJSON_CreateObject`, `cJSON_PrintUnformatted`).
@@ -34,14 +36,17 @@ Việc còn lại và thứ tự thực hiện nằm ở `docs/PLAN_FINAL.md` (f
 ## 2. Phong cách code C chuẩn (học theo cấu trúc mẫu `filesharingsystem`, giữ đúng kiến trúc IT4062)
 
 ### Tổ chức module & phân tách hàm
-- **Tách tầng rõ ràng**:
+- **Chia file theo chức năng, KHÔNG chia theo tầng** (đọc code phải nhảy qua ít file nhất):
+  - Mỗi nhóm lệnh nằm trọn trong một file, gồm cả handler lẫn SQL: `auth.c`, `resource.c`, `search.c`, `acl.c`, `copy.c`, `transfer.c`, `manifest.c`. **Không** tạo lại các file kiểu `*_handlers.c`.
+  - Hàm chỉ được gọi ở một chỗ thì viết thẳng vào chỗ đó. Chỉ tách hàm khi có từ hai nơi dùng, khi test C gọi trực tiếp, hoặc khi hàm quá dài.
+  - Đầu mỗi file `.c` có vài dòng nói file làm gì và luồng chính; trong file chia phần bằng `/* ==== 1. Tên phần ==== */`.
   - `main.c` giữ thật gọn: chỉ đọc tham số CLI, tạo listener socket, khởi tạo DB/storage, in log khởi động rồi gọi vòng lặp sự kiện `run_server_loop()`.
   - **Dispatcher mỏng (thin dispatcher)**: bộ điều phối lệnh (`command_dispatch`) chỉ parse khung request, kiểm tra phiên/trạng thái chung, rồi rẽ nhánh `if / else if` gọn gàng gọi thẳng vào từng hàm `handle_<lenh>(...)` riêng biệt — **không nhồi logic nhiều lệnh vào một hàm dài hàng trăm dòng**.
   - **1 hàm handler = 1 lệnh cụ thể** (ví dụ: `handle_register`, `handle_login`, `handle_list`, `handle_mkdir`, `handle_rename`, `handle_delete`, `handle_move`, `handle_copy`, `handle_search`...), gom nhóm theo file nghiệp vụ (`auth`, `resources`, `copy`, `permissions`, `transfer`).
 - **Luồng chuẩn bên trong mỗi hàm handler** (viết thẳng từ trên xuống dưới, **fail-fast / return sớm** để tránh lồng `if/else` quá sâu):
   1. Kiểm tra & parse tham số đầu vào (sai trả `BAD_REQUEST` ngay).
   2. Kiểm tra điều kiện nghiệp vụ, quyền `acl_can()` và khóa tranh chấp `locks`.
-  3. Gọi hàm nghiệp vụ/DB tầng dưới (`auth_*`, `resource_*`, `copy_*`, ...).
+  3. Chạy SQL ngay tại đây bằng `db_prepare()` + `bind` + `db_finish_write()`; nhiều câu ghi thì bọc trong `db_begin()` / `db_end(r)`.
   4. Đóng gói dữ liệu phản hồi và trả về `Result`.
 - **Hằng số & đặt tên nhất quán theo tầng**:
   - Gom tên lệnh, kích thước buffer và mã trạng thái thành hằng số/`#define` hoặc `enum` rõ ràng (tránh lặp chuỗi/số cứng rải rác).
@@ -75,7 +80,7 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
 
     /* 1. Đọc và kiểm tra tham số. */
     int64_t id = 0;
-    if (!json_id(cJSON_GetObjectItemCaseSensitive(args, "id"), &id)) return BAD_REQUEST;
+    if (!json_id(args, "id", &id)) return BAD_REQUEST;
 
     /* 2. Kiểm tra tài nguyên và quyền. */
     Resource target;
@@ -148,7 +153,8 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
    *         NOT_FOUND nếu không tồn tại; IO_ERROR khi SQLite/file lỗi.
    */
   ```
-- **Comment trong thân hàm:**
+- **Comment trong thân hàm** (quan trọng hơn khối Doxygen; Doxygen giữ ngắn, giải thích để trong thân hàm):
+  - Viết cho người mới đọc lần đầu: mỗi bước nói **làm gì và vì sao phải làm vậy**, ví dụ "xóa DB trước rồi mới xóa file, vì làm ngược lại mà DB lỗi thì mất dữ liệu".
   - Comment tiếng Việt theo từng bước lớn (`/* 1. ... */`, `/* 2. ... */`) để người đọc lần theo luồng xử lý dễ dàng.
   - Ở các chỗ quan trọng của môn LTM và lời gọi thư viện chính, giải thích **tác dụng, tham số/flag và lý do xử lý**: `socket`/`select`/`fcntl`, byte order (`htonl`/`ntohl`), giữ phần dư & `memmove`, cập nhật `send_offset`, chờ `EAGAIN`/`EINTR`, dừng đọc khi `send_buf` thiếu chỗ (backpressure), vòng đời SQLite (`prepare`/`bind`/`step`/`finalize`, `BEGIN`/`COMMIT`/`ROLLBACK`), OpenSSL, `cJSON`, và file POSIX.
   - Không comment máy móc những câu lệnh hiển nhiên; không ghi chú tính năng chưa implement như thể đã chạy.
@@ -156,5 +162,5 @@ Result handle_cwd(Client *c, const cJSON *args, cJSON **data) {
 ## 5. Quy trình thực hiện và kiểm thử
 1. **Đọc đúng yêu cầu** trong `docs/requirement.txt` và `docs/PLAN_FINAL.md`, bám sát danh sách tính năng đã đăng ký.
 2. **Thiết kế bản đơn giản nhất đạt yêu cầu trước**: ưu tiên luồng chính chạy đúng + các trường hợp biên bắt buộc ở mục 3; không tự thêm lớp abstraction hay cơ chế phòng thủ chưa yêu cầu.
-3. **Giữ ổn định các header giao tiếp** (`frame.h`, `stream.h`, `resource.h`, `storage.h`, `locks.h`, `acl.h`, `transfer.h`; lưu ý `transfer.h` và `locks.h` đã đổi chữ ký: `transfer_on_frame`/`transfer_on_writable` trả `int`, bổ sung `transfer_abort`, còn `lock_busy_tree`/`reservation_busy_tree` nhận `int *busy` và trả `Result`). Nếu cần thay đổi chữ ký hàm, protocol hoặc schema, cập nhật đồng bộ test và ghi rõ ảnh hưởng trong `docs/protocol.md`.
+3. **Giữ ổn định các header giao tiếp** (`frame.h`, `client.h`, `resource.h`, `storage.h`, `locks.h`, `acl.h`, `transfer.h`; lưu ý `transfer.h` và `locks.h` đã đổi chữ ký: `transfer_on_frame`/`transfer_on_writable` trả `int`, bổ sung `transfer_abort`, còn `lock_busy_tree`/`reservation_busy_tree` nhận `int *busy` và trả `Result`). Nếu cần thay đổi chữ ký hàm, protocol hoặc schema, cập nhật đồng bộ test và ghi rõ ảnh hưởng trong `docs/protocol.md`.
 4. **Kiểm tra sau khi sửa**: biên dịch sạch với `-std=c11 -Wall -Wextra` (không warning) và chạy đầy đủ test (`make -C server test`), không xóa hay làm yếu test để pass. Mục tiêu nghiệm thu chính thức là **Linux/WSL** (kết quả trên macOS không thay thế nghiệm thu Linux).

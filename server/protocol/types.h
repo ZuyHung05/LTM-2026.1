@@ -38,10 +38,4 @@ typedef struct {
     Visibility visibility;
     uint64_t size;
 } Resource;
-typedef struct {
-    int64_t owner_id, parent_id;
-    const char *name, *storage_key, *sha256;
-    uint64_t size;
-    int client_id;
-} UploadCommit;
 #endif

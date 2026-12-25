@@ -1,24 +1,121 @@
+/*
+ * Trung tâm điều phối lệnh. Muốn hiểu server làm gì với một lệnh, bắt đầu từ command_dispatch():
+ *
+ *   frame -> parse JSON {cmd, args} -> run_command() gọi handle_xxx() -> ghi audit -> RESPONSE
+ */
 #include "command.h"
-#include "json_args.h"
-#include "../auth/auth_handlers.h"
-#include "../net/stream.h"
-#include "../permissions/acl_handlers.h"
-#include "../resources/resource_handlers.h"
-#include "../resources/search_handlers.h"
+#include "../auth/auth.h"
+#include "../copy/copy.h"
+#include "../database/db.h"
+#include "../permissions/acl.h"
+#include "../resources/resource.h"
+#include "../resources/search.h"
 #include "../transfer/manifest.h"
 #include "../transfer/transfer.h"
-#include "../utils/audit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* ==================== 1. Đọc tham số ==================== */
+
 /**
- * @brief Đổi mã `Result` nội bộ thành chuỗi `code` chuẩn gửi trong JSON RESPONSE.
+ * @brief Đọc một số nguyên dương trong `args`.
  *
- * @param[in] r  Mã kết quả nội bộ.
- * @return Chuỗi hằng tĩnh tương ứng với mã lỗi (không cần giải phóng).
+ * @param[in]  args  Object JSON tham số.
+ * @param[in]  key   Tên trường cần đọc.
+ * @param[out] out   Nhận giá trị khi hợp lệ.
+ * @return 1 nếu hợp lệ; 0 nếu thiếu, không phải số, nhỏ hơn 1 hoặc có phần thập phân.
  */
-static const char *code_name(Result r) {
+int json_id(const cJSON *args, const char *key, int64_t *out) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(args, key);
+    if (!cJSON_IsNumber(item) || item->valuedouble < 1) {
+        return 0;
+    }
+    /* cJSON lưu mọi số dạng double. Ép sang số nguyên rồi so lại để loại số lẻ như 2.5. */
+    int64_t value = (int64_t)item->valuedouble;
+    if ((double)value != item->valuedouble) {
+        return 0;
+    }
+    *out = value;
+    return 1;
+}
+
+/**
+ * @brief Đọc số nguyên dương không bắt buộc, ví dụ `parent_id` của MKDIR.
+ *
+ * @param[in]  args      Object JSON tham số.
+ * @param[in]  key       Tên trường cần đọc.
+ * @param[in]  fallback  Giá trị dùng khi client không gửi trường này.
+ * @param[out] out       Nhận giá trị kết quả.
+ * @return 1 nếu dùng được; 0 nếu client có gửi nhưng sai định dạng.
+ */
+int optional_id(const cJSON *args, const char *key, int64_t fallback, int64_t *out) {
+    if (cJSON_GetObjectItemCaseSensitive(args, key) == NULL) {
+        *out = fallback;
+        return 1;
+    }
+    return json_id(args, key, out);
+}
+
+/**
+ * @brief Đọc một chuỗi trong `args`.
+ *
+ * @param[in] args  Object JSON tham số.
+ * @param[in] key   Tên trường cần đọc.
+ * @return Chuỗi mượn từ cây JSON (không được free); NULL nếu thiếu hoặc không phải chuỗi.
+ */
+const char *json_text(const cJSON *args, const char *key) {
+    return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, key));
+}
+
+/**
+ * @brief Đọc tham số phân trang chung của LIST và SEARCH. Không gửi `limit` thì lấy 20 mục.
+ *
+ * @param[in]  args       Object JSON tham số.
+ * @param[in]  max_limit  Số mục tối đa cho phép trong một trang.
+ * @param[out] limit      Nhận số mục của trang.
+ * @param[out] after_id   Nhận ID cuối của trang trước; 0 nghĩa là trang đầu.
+ * @return 1 nếu hợp lệ; 0 nếu sai.
+ */
+int page_args(const cJSON *args, int max_limit, int *limit, int64_t *after_id) {
+    int64_t n = 0;
+    if (!optional_id(args, "limit", 20, &n) || n > max_limit) {
+        return 0;
+    }
+    *limit = (int)n;
+
+    /* after_id = 0 là hợp lệ (trang đầu) nên phải xét riêng, vì json_id chỉ nhận số từ 1. */
+    const cJSON *after = cJSON_GetObjectItemCaseSensitive(args, "after_id");
+    if (cJSON_IsNumber(after) && after->valuedouble == 0) {
+        *after_id = 0;
+        return 1;
+    }
+    return optional_id(args, "after_id", 0, after_id);
+}
+
+/**
+ * @brief Ghi `next_after_id` để client biết xin trang sau từ đâu.
+ *
+ * @param[in,out] data  Object JSON kết quả.
+ * @param[in]     next  ID cuối cùng đã xét; 0 nếu không còn trang sau (ghi null).
+ */
+void add_next_cursor(cJSON *data, int64_t next) {
+    if (next > 0) {
+        cJSON_AddNumberToObject(data, "next_after_id", (double)next);
+    } else {
+        cJSON_AddNullToObject(data, "next_after_id");
+    }
+}
+
+/* ==================== 2. Trả lời và ghi nhật ký ==================== */
+
+/**
+ * @brief Đổi mã kết quả nội bộ thành chuỗi `code` gửi cho client.
+ *
+ * @param[in] r  Mã kết quả.
+ * @return Chuỗi hằng, không cần giải phóng.
+ */
+static const char *result_name(Result r) {
     switch (r) {
     case RESULT_OK:       return "OK";
     case BAD_REQUEST:     return "BAD_REQUEST";
@@ -36,148 +133,212 @@ static const char *code_name(Result r) {
 }
 
 /**
- * @brief Ghi 1 dòng nhật ký kiểm toán; lỗi ghi log được in stderr và không đảo kết quả nghiệp vụ.
+ * @brief Ghi một dòng nhật ký vào bảng `audit_logs`.
  *
- * @param[in] actor        ID người dùng thực hiện (<= 0 lưu NULL).
- * @param[in] action       Tên thao tác ghi log.
- * @param[in] resource_id  ID tài nguyên liên quan (<= 0 lưu NULL).
- * @param[in] result       Mã kết quả nghiệp vụ.
- * @param[in] detail       Chi tiết bổ sung an toàn (có thể NULL).
+ * Lỗi ghi nhật ký chỉ in ra stderr, không làm hỏng lệnh vừa chạy.
+ * Không bao giờ đưa mật khẩu hay nội dung file vào `detail`.
+ *
+ * @param[in] user_id      Người thực hiện; <= 0 nếu chưa đăng nhập.
+ * @param[in] action       Tên thao tác, ví dụ "MKDIR".
+ * @param[in] resource_id  Tài nguyên liên quan; <= 0 nếu không có.
+ * @param[in] result       Kết quả của thao tác.
+ * @param[in] detail       Ghi chú thêm, có thể NULL.
+ * @return RESULT_OK nếu đã ghi; mã lỗi nếu SQLite lỗi.
  */
-static void record_audit(int64_t actor, const char *action, int64_t resource_id,
-                         Result result, const char *detail) {
-    if (audit_log(actor, action, resource_id, code_name(result), detail) != RESULT_OK) {
-        fprintf(stderr, "Audit failed: action=%s code=%s\n", action, code_name(result));
+Result audit_log(int64_t user_id, const char *action, int64_t resource_id, Result result,
+                 const char *detail) {
+    Result r = IO_ERROR;
+    sqlite3_stmt *stmt = db_prepare("INSERT INTO audit_logs(user_id, action, resource_id, result, "
+                                    "detail) VALUES(?, ?, ?, ?, ?)");
+    if (stmt != NULL) {
+        /* Dấu ? nào không bind thì SQLite tự hiểu là NULL. */
+        if (user_id > 0) sqlite3_bind_int64(stmt, 1, user_id);
+        sqlite3_bind_text(stmt, 2, action, -1, SQLITE_TRANSIENT);
+        if (resource_id > 0) sqlite3_bind_int64(stmt, 3, resource_id);
+        sqlite3_bind_text(stmt, 4, result_name(result), -1, SQLITE_TRANSIENT);
+        if (detail != NULL) sqlite3_bind_text(stmt, 5, detail, -1, SQLITE_TRANSIENT);
+        r = db_finish_write(stmt);
     }
+    if (r != RESULT_OK) {
+        fprintf(stderr, "Audit failed: action=%s code=%s\n", action, result_name(result));
+    }
+    return r;
 }
 
 /**
- * @brief Đóng gói JSON RESPONSE kèm thông điệp tùy chọn và xếp frame vào `c->send_buf`.
+ * @brief Đóng gói kết quả thành JSON rồi xếp frame RESPONSE vào hàng đợi gửi.
  *
- * Hàm tiếp nhận quyền sở hữu `data` và tự giải phóng nếu báo lỗi hoặc hết bộ nhớ.
+ * Thành công: `{"ok":true, "code":"OK", "data":{...}}`.
+ * Thất bại:   `{"ok":false, "code":"FORBIDDEN", "message":"FORBIDDEN"}`.
  *
- * @param[in,out] c        Kết nối client nhận phản hồi.
- * @param[in]     r        Mã kết quả xử lý.
- * @param[in]     data     Object JSON dữ liệu thành công (có thể NULL; hàm nhận ownership).
- * @param[in]     message  Thông điệp lỗi tùy chỉnh (NULL sẽ dùng tên mã lỗi).
- * @return 0 nếu xếp frame thành công; -1 nếu lỗi cấp phát hoặc hàng đợi gửi không đủ chỗ.
+ * @param[in,out] c     Kết nối nhận câu trả lời.
+ * @param[in]     r     Kết quả của lệnh.
+ * @param[in]     data  Dữ liệu trả về, có thể NULL. Hàm nhận luôn quyền sở hữu và tự giải phóng.
+ * @return 0 nếu xếp được; -1 nếu hết bộ nhớ hoặc hàng đợi gửi thiếu chỗ (phải đóng kết nối).
  */
-static int respond_detail(Client *c, Result r, cJSON *data, const char *message) {
+int command_respond(Client *c, Result r, cJSON *data) {
+    /* 1. Dựng cây JSON. */
     cJSON *body = cJSON_CreateObject();
-    if (body == NULL) {
-        cJSON_Delete(data);
-        return -1;
-    }
-
-    const char *code = code_name(r);
     cJSON_AddBoolToObject(body, "ok", r == RESULT_OK);
-    cJSON_AddStringToObject(body, "code", code);
-
+    cJSON_AddStringToObject(body, "code", result_name(r));
     if (r == RESULT_OK) {
-        cJSON_AddItemToObject(body, "data", data ? data : cJSON_CreateObject());
+        if (data == NULL) data = cJSON_CreateObject();
+        cJSON_AddItemToObject(body, "data", data); /* data thành con của body. */
     } else {
-        cJSON_Delete(data);
-        cJSON_AddStringToObject(body, "message", message ? message : code);
+        cJSON_Delete(data); /* Lệnh lỗi thì bỏ dữ liệu dở dang. */
+        cJSON_AddStringToObject(body, "message", result_name(r));
     }
 
+    /* 2. Đổi cây JSON thành chuỗi; xóa body là xóa luôn data. */
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (json == NULL) {
         return -1;
     }
 
+    /* 3. Xếp vào hàng đợi. Frame JSON tối đa 16 KiB, dài hơn thì báo client xin ít mục lại. */
+    const char *text = json;
     if (strlen(json) > CONTROL_MAX) {
-        free(json);
-        if (r == RESULT_OK) {
-            return respond_detail(c, TOO_LARGE, NULL, "Giảm limit và thử lại");
-        }
-        return -1;
+        text = "{\"ok\":false,\"code\":\"TOO_LARGE\",\"message\":\"Giảm limit và thử lại\"}";
     }
-
-    int rc = frame_enqueue(c, RESPONSE, json, (uint32_t)strlen(json));
+    int rc = frame_enqueue(c, RESPONSE, text, (uint32_t)strlen(text));
     free(json);
     return rc;
 }
 
 /**
- * @brief Đóng gói và xếp frame JSON RESPONSE chuẩn (dùng tên mã lỗi làm `message`).
+ * @brief Kết thúc một việc kéo dài qua nhiều lượt `select()`: ghi audit rồi trả lời client.
  *
- * @param[in,out] c     Kết nối client nhận phản hồi.
- * @param[in]     r     Mã kết quả xử lý.
- * @param[in]     data  Object JSON dữ liệu trả về (có thể NULL; hàm nhận ownership).
- * @return 0 nếu thành công; -1 nếu lỗi bộ nhớ hoặc hàng đợi gửi đầy.
+ * @param[in,out] c       Kết nối thực hiện việc đó.
+ * @param[in]     action  "COPY", "UPLOAD" hoặc "DOWNLOAD".
+ * @param[in]     r       Kết quả cuối cùng.
+ * @param[in]     id      Tài nguyên mới tạo hoặc liên quan; 0 nếu không có.
+ * @return 0 nếu xếp được RESPONSE; -1 nếu phải đóng kết nối.
  */
-int command_respond(Client *c, Result r, cJSON *data) {
-    return respond_detail(c, r, data, NULL);
+int command_finish(Client *c, const char *action, Result r, int64_t id) {
+    audit_log(c->user_id, action, id, r, NULL);
+    cJSON *data = NULL;
+    if (r == RESULT_OK) {
+        data = cJSON_CreateObject();
+        cJSON_AddNumberToObject(data, "id", (double)id);
+    }
+    return command_respond(c, r, data);
 }
 
-/**
- * @brief Xử lý lệnh PING kiểm tra kết nối (không yêu cầu đăng nhập).
- *
- * @param[out] data  Nhận `{message:"PONG"}` (caller giải phóng).
- * @return RESULT_OK.
- */
-static Result handle_ping(cJSON **data) {
-    *data = cJSON_CreateObject();
-    cJSON_AddStringToObject(*data, "message", "PONG");
-    return RESULT_OK;
-}
+/* ==================== 3. Điều phối lệnh ==================== */
 
 /**
- * @brief Rẽ nhánh tên lệnh control tới đúng hàm `handle_*` tương ứng.
+ * @brief Gọi đúng hàm `handle_xxx` theo tên lệnh.
  *
- * Mỗi handler tự kiểm tra đăng nhập để lệnh không tồn tại vẫn trả `BAD_REQUEST`
- * ngay cả khi client chưa đăng nhập.
+ * Mỗi handler tự kiểm tra đăng nhập.
  *
- * @param[in,out] c       Kết nối client gửi lệnh.
- * @param[in]     cmd     Tên lệnh trích từ JSON request.
- * @param[in]     args    Object JSON tham số lệnh.
- * @param[out]    data    Con trỏ nhận object JSON kết quả (caller sở hữu).
- * @param[out]    action  Nhận tên hành động chuẩn để ghi audit (`cmd` hoặc `"UNKNOWN_COMMAND"`).
- * @return Mã `Result` của handler tương ứng, hoặc `BAD_REQUEST` nếu lệnh chưa hỗ trợ.
+ * @param[in,out] c       Kết nối gửi lệnh.
+ * @param[in]     cmd     Tên lệnh.
+ * @param[in]     args    Tham số của lệnh.
+ * @param[out]    data    Nhận dữ liệu trả về (người gọi sở hữu).
+ * @param[out]    action  Nhận tên ghi vào audit; lệnh lạ được ghi là "UNKNOWN_COMMAND".
+ * @return Kết quả của handler; BAD_REQUEST nếu không có lệnh này.
  */
 static Result run_command(Client *c, const char *cmd, const cJSON *args, cJSON **data,
                           const char **action) {
     *action = cmd;
-    if (strcmp(cmd, "PING") == 0) return handle_ping(data);
+    if (strcmp(cmd, "PING") == 0) {
+        *data = cJSON_CreateObject();
+        cJSON_AddStringToObject(*data, "message", "PONG");
+        return RESULT_OK;
+    }
+
+    /* Tài khoản: auth/auth.c */
     if (strcmp(cmd, "REGISTER") == 0) return handle_register(c, args, data);
     if (strcmp(cmd, "LOGIN") == 0) return handle_login(c, args, data);
-    if (strcmp(cmd, "LOGOUT") == 0) return handle_logout(c, args, data);
-    if (strcmp(cmd, "GET_PROFILE") == 0) return handle_get_profile(c, args, data);
+    if (strcmp(cmd, "LOGOUT") == 0) return handle_logout(c);
+    if (strcmp(cmd, "GET_PROFILE") == 0) return handle_get_profile(c, data);
     if (strcmp(cmd, "UPDATE_PROFILE") == 0) return handle_update_profile(c, args, data);
-    if (strcmp(cmd, "CHANGE_PASSWORD") == 0) return handle_change_password(c, args, data);
+    if (strcmp(cmd, "CHANGE_PASSWORD") == 0) return handle_change_password(c, args);
+
+    /* File và thư mục: resources/resource.c, copy/copy.c */
     if (strcmp(cmd, "CWD") == 0) return handle_cwd(c, args, data);
     if (strcmp(cmd, "LIST") == 0) return handle_list(c, args, data);
     if (strcmp(cmd, "MKDIR") == 0) return handle_mkdir(c, args, data);
     if (strcmp(cmd, "RENAME") == 0) return handle_rename(c, args, data);
     if (strcmp(cmd, "DELETE") == 0) return handle_delete(c, args, data);
     if (strcmp(cmd, "MOVE") == 0) return handle_move(c, args, data);
-    if (strcmp(cmd, "COPY") == 0) return handle_copy(c, args, data);
+    if (strcmp(cmd, "COPY") == 0) return handle_copy(c, args);
+
+    /* Tìm kiếm: resources/search.c */
     if (strcmp(cmd, "SEARCH") == 0) return handle_search(c, args, data);
     if (strcmp(cmd, "LIST_SHARED") == 0) return handle_list_shared(c, args, data);
     if (strcmp(cmd, "LIST_PUBLIC") == 0) return handle_list_public(c, args, data);
+
+    /* Phân quyền: permissions/acl.c */
     if (strcmp(cmd, "GET_ACL") == 0) return handle_get_acl(c, args, data);
     if (strcmp(cmd, "SET_VISIBILITY") == 0) return handle_set_visibility(c, args, data);
     if (strcmp(cmd, "GRANT") == 0) return handle_grant(c, args, data);
     if (strcmp(cmd, "REVOKE") == 0) return handle_revoke(c, args, data);
+
+    /* Truyền file: transfer/transfer.c. Truyền thư mục: transfer/manifest.c */
     if (strcmp(cmd, "UPLOAD_BEGIN") == 0) return handle_upload_begin(c, args, data);
     if (strcmp(cmd, "DOWNLOAD_BEGIN") == 0) return handle_download_begin(c, args, data);
-    if (strcmp(cmd, "CANCEL") == 0) return handle_cancel(c, args, data);
+    if (strcmp(cmd, "CANCEL") == 0) return handle_cancel(c);
     if (strcmp(cmd, "MANIFEST_PAGE") == 0) return handle_manifest_page(c, args, data);
     if (strcmp(cmd, "GET_MANIFEST") == 0) return handle_get_manifest(c, args, data);
+
     *action = "UNKNOWN_COMMAND";
     return BAD_REQUEST;
 }
 
 /**
- * @brief Nhận 1 frame TLP, parse JSON, chạy handler tương ứng, ghi audit và xếp RESPONSE.
+ * @brief Chạy một lệnh đã kiểm tra khung JSON, ghi audit rồi trả lời.
  *
- * @param[in,out] c  Kết nối client gửi frame.
- * @param[in]     f  Frame TLP mượn từ `c->recv_buf`.
- * @return 0 nếu xử lý xong và giữ socket; -1 nếu phải đóng kết nối.
+ * @param[in,out] c     Kết nối gửi lệnh.
+ * @param[in]     cmd   Tên lệnh.
+ * @param[in]     args  Tham số của lệnh.
+ * @return 0 nếu giữ kết nối; -1 nếu phải đóng.
+ */
+static int execute(Client *c, const char *cmd, const cJSON *args) {
+    /* 1. Lưu trước người gọi và ID tài nguyên để ghi audit, vì LOGOUT sẽ xóa c->user_id. */
+    int64_t user_id = c->user_id;
+    int64_t resource_id = 0;
+    json_id(args, "id", &resource_id);
+
+    /* 2. Chạy lệnh. */
+    cJSON *data = NULL;
+    const char *action = NULL;
+    Result r = run_command(c, cmd, args, &data, &action);
+
+    /* COPY mới chỉ bắt đầu; vòng select() chạy tiếp và sẽ trả lời khi copy xong. */
+    if (c->copy_job != NULL) {
+        return 0;
+    }
+
+    /* 3. Vài lệnh chỉ biết ID sau khi chạy xong: LOGIN, REGISTER và MKDIR. */
+    if (user_id == 0) {
+        user_id = c->user_id;
+    }
+    if (r == RESULT_OK && strcmp(cmd, "REGISTER") == 0) {
+        json_id(data, "id", &user_id);
+        json_id(data, "root_id", &resource_id);
+    }
+    if (r == RESULT_OK && strcmp(cmd, "MKDIR") == 0) {
+        json_id(data, "id", &resource_id);
+    }
+
+    /* 4. Ghi audit (trừ PING) rồi trả lời. */
+    if (strcmp(cmd, "PING") != 0) {
+        audit_log(user_id, action, resource_id, r, NULL);
+    }
+    return command_respond(c, r, data);
+}
+
+/**
+ * @brief Xử lý một frame vừa nhận đủ từ client.
+ *
+ * @param[in,out] c  Kết nối gửi frame.
+ * @param[in]     f  Frame; `f->payload` trỏ thẳng vào `c->recv_buf`, chỉ dùng trong hàm này.
+ * @return 0 nếu giữ kết nối; -1 nếu phải đóng.
  */
 int command_dispatch(Client *c, const Frame *f) {
-    /* 1. Kiểm tra chiều và loại frame (DATA/END bàn giao thẳng cho transfer). */
+    /* 1. Dữ liệu file thì giao cho phần upload. Client không được phép gửi RESPONSE. */
     if (f->type == RESPONSE) {
         return -1;
     }
@@ -185,112 +346,26 @@ int command_dispatch(Client *c, const Frame *f) {
         return transfer_on_frame(c, f);
     }
 
-    /* 2. Copy payload thêm '\0' rồi parse JSON request {cmd, args}. */
-    char text[CONTROL_MAX + 1];
-    memcpy(text, f->payload, f->len);
-    text[f->len] = '\0';
-
-    cJSON *json = cJSON_Parse(text);
-    if (!cJSON_IsObject(json)) {
-        cJSON_Delete(json);
-        record_audit(c->user_id, "INVALID_REQUEST", 0, BAD_REQUEST, NULL);
-        return command_respond(c, BAD_REQUEST, NULL);
-    }
-
-    const cJSON *cmd_item = cJSON_GetObjectItemCaseSensitive(json, "cmd");
+    /* 2. Còn lại là REQUEST: phải có dạng {"cmd": chuỗi, "args": object}. */
+    cJSON *json = cJSON_ParseWithLength((const char *)f->payload, f->len);
+    const char *cmd = json_text(json, "cmd");
     const cJSON *args = cJSON_GetObjectItemCaseSensitive(json, "args");
-    if (!cJSON_IsString(cmd_item) || !cJSON_IsObject(args)) {
-        cJSON_Delete(json);
-        record_audit(c->user_id, "INVALID_REQUEST", 0, BAD_REQUEST, NULL);
-        return command_respond(c, BAD_REQUEST, NULL);
+
+    Result error = RESULT_OK;
+    if (cmd == NULL || !cJSON_IsObject(args)) {
+        error = BAD_REQUEST;
+    } else if (c->transfer != NULL && strcmp(cmd, "LOGOUT") != 0 && strcmp(cmd, "CANCEL") != 0) {
+        error = INVALID_STATE; /* Đang truyền file thì chỉ nhận CANCEL và LOGOUT. */
     }
 
-    /* 3. Đang truyền file thì chỉ nhận CANCEL và LOGOUT. */
-    const char *cmd = cmd_item->valuestring;
-    if (c->transfer != NULL && strcmp(cmd, "LOGOUT") != 0 &&
-        strcmp(cmd, "CANCEL") != 0) {
-        record_audit(c->user_id, "INVALID_REQUEST", 0, INVALID_STATE, NULL);
-        cJSON_Delete(json);
-        return command_respond(c, INVALID_STATE, NULL);
+    /* 3. Lệnh sai thì từ chối, đúng thì chạy. */
+    int rc;
+    if (error != RESULT_OK) {
+        audit_log(c->user_id, "INVALID_REQUEST", 0, error, NULL);
+        rc = command_respond(c, error, NULL);
+    } else {
+        rc = execute(c, cmd, args);
     }
-
-    /* 4. Chụp actor/resource trước khi chạy handler (LOGOUT sẽ xóa c->user_id). */
-    int64_t actor = c->user_id;
-    int64_t res_id = 0;
-    json_id(cJSON_GetObjectItemCaseSensitive(args, "id"), &res_id);
-
-    cJSON *data = NULL;
-    const char *action = NULL;
-    Result r = run_command(c, cmd, args, &data, &action);
-
-    /* COPY chạy nhiều lượt trong event loop nên chưa ghi audit hay trả RESPONSE ngay. */
-    if (strcmp(cmd, "COPY") == 0 && r == RESULT_OK && c->copy_job != NULL) {
-        c->copy_source_id = res_id;
-        cJSON_Delete(json);
-        return 0;
-    }
-
-    /* 5. Ghi audit_log cho mọi lệnh trừ PING. */
-    if (actor == 0 && c->user_id > 0) {
-        actor = c->user_id;
-    }
-    if (strcmp(cmd, "MKDIR") == 0 && r == RESULT_OK) {
-        json_id(cJSON_GetObjectItemCaseSensitive(data, "id"), &res_id);
-    }
-    if (strcmp(cmd, "REGISTER") == 0 && r == RESULT_OK && data != NULL) {
-        json_id(cJSON_GetObjectItemCaseSensitive(data, "id"), &actor);
-        json_id(cJSON_GetObjectItemCaseSensitive(data, "root_id"), &res_id);
-    }
-    if (strcmp(cmd, "PING") != 0) {
-        record_audit(actor, action, res_id, r, NULL);
-    }
-
-    /* 6. Trả RESPONSE. */
     cJSON_Delete(json);
-    return command_respond(c, r, data);
-}
-
-/**
- * @brief Ghi nhật ký audit cho thao tác kết thúc sau nhiều lượt `select()` (COPY, UPLOAD, DOWNLOAD).
- *
- * @param[in] c            Kết nối client thực hiện thao tác.
- * @param[in] action       Tên thao tác (`"COPY"`, `"UPLOAD"`, `"DOWNLOAD"`).
- * @param[in] resource_id  ID tài nguyên liên quan (0 để lưu SQL NULL).
- * @param[in] result       Mã kết quả cuối cùng của thao tác.
- */
-void command_audit(Client *c, const char *action, int64_t resource_id, Result result) {
-    record_audit(c->user_id, action, resource_id, result, NULL);
-}
-
-/**
- * @brief Ghi audit và gửi RESPONSE cuối cho COPY, UPLOAD hoặc DOWNLOAD bị lỗi.
- *
- * @param[in,out] c       Kết nối client nhận RESPONSE cuối.
- * @param[in]     action  Tên thao tác ghi audit (`"COPY"`, `"UPLOAD"`, `"DOWNLOAD"`).
- * @param[in]     result  Mã kết quả cuối cùng.
- * @param[in]     id      ID tài nguyên tạo ra hoặc liên quan; 0 nếu không có.
- * @return 0 nếu xếp RESPONSE thành công; -1 nếu lỗi bộ nhớ hoặc hàng đợi gửi đầy.
- */
-int command_transfer_finished(Client *c, const char *action, Result result, int64_t id) {
-    command_audit(c, action, id, result);
-    cJSON *data = NULL;
-    if (result == RESULT_OK) {
-        data = cJSON_CreateObject();
-        cJSON_AddNumberToObject(data, "id", (double)id);
-    }
-    return command_respond(c, result, data);
-}
-
-/**
- * @brief Kết thúc lệnh COPY: thành công thì ghi audit/trả ID bản mới, lỗi thì ghi audit ID nguồn.
- *
- * @param[in,out] c           Kết nối client sở hữu lệnh COPY.
- * @param[in]     result      Mã kết quả cuối cùng của job COPY.
- * @param[in]     created_id  ID tài nguyên mới tạo (dùng khi `result == RESULT_OK`).
- * @return 0 nếu xếp RESPONSE thành công; -1 nếu phải đóng kết nối.
- */
-int command_copy_finished(Client *c, Result result, int64_t created_id) {
-    int64_t id = (result == RESULT_OK) ? created_id : c->copy_source_id;
-    c->copy_source_id = 0;
-    return command_transfer_finished(c, "COPY", result, id);
+    return rc;
 }
