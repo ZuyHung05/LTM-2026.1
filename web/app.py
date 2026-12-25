@@ -189,4 +189,7 @@ if __name__ == '__main__':
     if len(sys.argv) < 3:
         sys.exit('Usage: python3 app.py <server_host> <server_port> [web_port]')
     app.config['SERVER'] = (sys.argv[1], int(sys.argv[2]))
-    app.run(host='127.0.0.1', port=int(sys.argv[3]) if len(sys.argv) > 3 else 8080, threaded=True)
+    web_port = 8080
+    if len(sys.argv) > 3:
+        web_port = int(sys.argv[3])
+    app.run(host='127.0.0.1', port=web_port, threaded=True)

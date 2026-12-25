@@ -2,79 +2,172 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>File Server</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23f2b705' d='M2 5h7l2 3h11v12H2z'/></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <form id="login-form">
-    <h1>File Server</h1>
-    <input id="username" placeholder="Tên đăng nhập" required>
-    <input id="password" type="password" placeholder="Mật khẩu (8 ký tự trở lên)" required>
-    <button>Đăng nhập</button>
-    <button type="button" id="register">Đăng ký</button>
-  </form>
+  <!-- Kho biểu tượng: app.js và các thẻ <use> bên dưới lấy hình theo id. -->
+  <svg hidden>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6h6l2 3h10v10H3z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4"/></symbol>
+    <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-4 3-6 6.5-6s6.5 2 6.5 6M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.4c2.2 .8 3.5 2.8 3.5 5.6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l5 5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M4 20h16"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V5M7 9.5l5-5 5 5M4 20h16"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/></symbol>
+  </svg>
 
-  <main id="app" hidden>
-    <header>
-      <h1>File Server</h1>
-      <span id="profile"></span>
-      <button id="edit-profile">Đổi tên hiển thị</button>
-      <button id="change-password">Đổi mật khẩu</button>
-      <button id="logout">Đăng xuất</button>
-    </header>
-    <nav>
-      <button data-view="mine">My Files</button>
-      <button data-view="shared">Shared with Me</button>
-      <button data-view="public">Public Files</button>
-      <form id="search-form"><input id="query" placeholder="Tìm theo tên"><button>Tìm</button></form>
-    </nav>
-    <div id="path"></div>
-    <div id="folder-actions">
-      <button id="new-folder">Tạo thư mục</button>
-      <label class="button">Tải file lên<input id="files" type="file" multiple hidden></label>
-      <button id="upload-folder">Tải thư mục lên</button>
-      <button id="paste" hidden>Dán vào đây</button>
-    </div>
-    <table>
-      <thead><tr><th>Tên</th><th>Chủ sở hữu</th><th>Vị trí</th><th>Kích thước</th>
-        <th>Chia sẻ</th><th>Quyền</th><th>Thao tác</th></tr></thead>
-      <tbody id="items"></tbody>
-    </table>
-    <button id="more" hidden>Xem thêm</button>
-    <h2>Tiến độ truyền file</h2>
-    <ul id="transfers"></ul>
-  </main>
+  <!-- ===== Đăng nhập / Đăng ký ===== -->
+  <div id="login-page">
+    <section class="intro">
+      <strong class="brand">File Server</strong>
+      <svg class="big-folder" viewBox="0 0 320 220" aria-hidden="true">
+        <path d="M20 30h96l24 30h160v130H20z" fill="#c48f00"/>
+        <path d="M62 14h150l34 34v110H62z" fill="#fff"/>
+        <path d="M212 14v34h34z" fill="#d9d9d9"/>
+        <path d="M86 60h120M86 82h136M86 104h90" stroke="#b9b9b9" stroke-width="7"/>
+        <path d="M4 92h312l-18 108H20z" fill="#f2b705"/>
+      </svg>
+      <p>Lưu trữ và chia sẻ file cho cả nhóm.</p>
+    </section>
+    <form id="login-form">
+      <h1 id="login-title">Đăng nhập</h1>
+      <label>Tên đăng nhập
+        <input id="username" autocomplete="username" required minlength="3" maxlength="32"
+               pattern="[A-Za-z0-9_]+" title="3 đến 32 ký tự: chữ không dấu, số, gạch dưới">
+      </label>
+      <label>Mật khẩu
+        <input id="password" type="password" autocomplete="current-password" required minlength="8">
+      </label>
+      <p id="login-hint" class="hint" hidden>Tên đăng nhập gồm 3 đến 32 chữ không dấu, số hoặc gạch dưới. Mật khẩu từ 8 ký tự.</p>
+      <p id="login-error" class="error" role="alert"></p>
+      <button id="login-submit" class="primary">Đăng nhập</button>
+      <p class="switch"><span id="switch-text">Chưa có tài khoản?</span>
+        <button id="switch-mode" type="button" class="link">Đăng ký</button></p>
+    </form>
+  </div>
 
-  <dialog id="share">
-    <h2 id="share-name"></h2>
-    <label>Chế độ
-      <select id="visibility">
-        <option value="PRIVATE">Private: chỉ mình tôi</option>
-        <option value="SHARED">Shared: người được cấp quyền</option>
-        <option value="PUBLIC">Public: mọi người đọc được</option>
-      </select>
-    </label>
-    <button id="save-visibility">Lưu chế độ</button>
-    <ul id="acl"></ul>
-    <input id="grant-user" placeholder="Tên người dùng">
-    <label><input type="checkbox" id="perm-r" checked>r</label>
-    <label><input type="checkbox" id="perm-w">w</label>
-    <label><input type="checkbox" id="perm-x" checked>x</label>
-    <button id="grant">Cấp quyền</button>
-    <p><label><input type="checkbox" id="recursive" checked>Áp dụng cho cả thư mục con và file bên trong</label></p>
-    <button id="close-share">Đóng</button>
+  <!-- ===== Màn hình chính ===== -->
+  <div id="app" hidden>
+    <aside>
+      <strong class="brand">File Server</strong>
+      <nav>
+        <button data-view="mine"><svg><use href="#i-folder"/></svg>My Files</button>
+        <button data-view="shared"><svg><use href="#i-people"/></svg>Shared with Me</button>
+        <button data-view="public"><svg><use href="#i-globe"/></svg>Public Files</button>
+      </nav>
+      <button id="account" aria-haspopup="menu">
+        <span id="avatar"></span>
+        <span class="account-name"><b id="display-name"></b><small id="account-username"></small></span>
+      </button>
+    </aside>
+
+    <main id="main">
+      <form id="search-form" role="search">
+        <svg><use href="#i-search"/></svg>
+        <input id="query" type="search" placeholder="Tìm file, thư mục theo tên" aria-label="Tìm theo tên" required>
+        <button>Tìm</button>
+      </form>
+
+      <div class="title-row">
+        <h1 id="path"></h1>
+        <div id="folder-actions">
+          <button id="new-folder"><svg><use href="#i-plus"/></svg>Thư mục mới</button>
+          <button id="upload-folder"><svg><use href="#i-folder"/></svg>Tải thư mục lên</button>
+          <button id="upload-files" class="primary"><svg><use href="#i-upload"/></svg>Tải file lên</button>
+          <input id="files" type="file" multiple hidden>
+        </div>
+      </div>
+
+      <div id="clipboard" hidden>
+        <span id="clipboard-text"></span>
+        <button id="paste" class="primary">Dán vào đây</button>
+        <button id="cancel-paste">Hủy</button>
+      </div>
+
+      <table>
+        <thead><tr><th>Tên</th><th class="wide">Chủ sở hữu</th><th class="wide">Kích thước</th>
+          <th>Chia sẻ</th><th class="wide">Quyền</th><th><span class="sr-only">Thao tác</span></th></tr></thead>
+        <tbody id="items"></tbody>
+      </table>
+      <div id="empty" hidden>
+        <svg><use href="#i-folder"/></svg>
+        <p id="empty-text"></p>
+      </div>
+      <button id="more" hidden>Xem thêm</button>
+    </main>
+
+    <section id="transfer-panel" aria-label="Tiến độ truyền file" hidden>
+      <header><b>Tiến độ truyền file</b><button id="clear-transfers" class="link">Ẩn mục đã xong</button></header>
+      <ul id="transfers"></ul>
+    </section>
+  </div>
+
+  <!-- Menu dùng chung cho nút "..." của từng dòng và cho tài khoản. -->
+  <div id="menu" popover></div>
+
+  <!-- ===== Hộp thoại ===== -->
+  <!-- Hỏi một câu: nhập tên hoặc xác nhận (thay cho prompt() và confirm()). -->
+  <dialog id="ask">
+    <form method="dialog">
+      <h2 id="ask-title"></h2>
+      <p id="ask-text"></p>
+      <input id="ask-input" aria-labelledby="ask-title">
+      <div class="buttons">
+        <button type="button" data-close>Hủy</button>
+        <button id="ask-ok" value="ok"></button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="password-dialog">
-    <h2>Đổi mật khẩu</h2>
     <form id="password-form">
-      <p><input id="old-password" type="password" placeholder="Mật khẩu hiện tại" required></p>
-      <p><input id="new-password" type="password" placeholder="Mật khẩu mới (8 ký tự trở lên)" required></p>
-      <button type="submit">Lưu mật khẩu</button>
-      <button type="button" id="close-password">Hủy</button>
+      <h2>Đổi mật khẩu</h2>
+      <label>Mật khẩu hiện tại
+        <input id="old-password" type="password" autocomplete="current-password" required></label>
+      <label>Mật khẩu mới (từ 8 ký tự)
+        <input id="new-password" type="password" autocomplete="new-password" required minlength="8"></label>
+      <div class="buttons">
+        <button type="button" data-close>Hủy</button>
+        <button class="primary">Lưu mật khẩu</button>
+      </div>
     </form>
   </dialog>
-  <p id="message" role="status"></p>
+
+  <dialog id="share">
+    <h2 id="share-name"></h2>
+    <label id="recursive-row" class="check">
+      <input type="checkbox" id="recursive">Áp dụng cho cả thư mục con và file bên trong</label>
+
+    <h3>Ai xem được?</h3>
+    <form id="visibility-form">
+      <label class="choice"><input type="radio" name="visibility" value="PRIVATE">
+        <span><b>Private</b> Chỉ mình tôi</span></label>
+      <label class="choice"><input type="radio" name="visibility" value="SHARED">
+        <span><b>Shared</b> Những người được cấp quyền</span></label>
+      <label class="choice"><input type="radio" name="visibility" value="PUBLIC">
+        <span><b>Public</b> Mọi người đều đọc được</span></label>
+      <button>Lưu chế độ</button>
+    </form>
+
+    <h3>Người được cấp quyền</h3>
+    <ul id="acl"></ul>
+    <form id="grant-form">
+      <input id="grant-user" placeholder="Tên đăng nhập" aria-label="Tên đăng nhập của người được cấp quyền" required>
+      <label class="check"><input type="checkbox" id="perm-r" checked>Đọc (r)</label>
+      <label class="check"><input type="checkbox" id="perm-w">Ghi (w)</label>
+      <label class="check"><input type="checkbox" id="perm-x" checked>Mở thư mục (x)</label>
+      <button>Cấp quyền</button>
+    </form>
+    <div class="buttons"><button type="button" class="primary" data-close>Xong</button></div>
+  </dialog>
+
+  <!-- popover để thông báo luôn nằm trên cả hộp thoại đang mở. -->
+  <p id="message" role="status" popover="manual"></p>
   <script src="app.js"></script>
 </body>
 </html>
