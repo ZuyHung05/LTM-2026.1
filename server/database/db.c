@@ -45,17 +45,17 @@ static char *read_file_text(const char *path) {
 static int has_users_table(void) {
     sqlite3_stmt *stmt = NULL;
     const char *sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'";
-    if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) { /* Biên dịch câu SELECT kiểm tra bảng users. */
         return -1;
     }
-    int step = sqlite3_step(stmt);
+    int step = sqlite3_step(stmt); /* Chạy SELECT xem có trả về dòng nào không. */
     int found = -1;
     if (step == SQLITE_ROW) {
         found = 1;
     } else if (step == SQLITE_DONE) {
         found = 0;
     }
-    sqlite3_finalize(stmt);
+    sqlite3_finalize(stmt); /* Hủy statement sau khi kiểm tra xong. */
     return found;
 }
 
@@ -67,38 +67,38 @@ static int has_users_table(void) {
  * @return 0 nếu mở và sẵn sàng thành công; -1 nếu mở DB, bật FK hoặc chạy schema thất bại.
  */
 int db_open(const char *path, const char *schema_path) {
-    if (sqlite3_open(path, &conn) != SQLITE_OK) {
+    if (sqlite3_open(path, &conn) != SQLITE_OK) { /* Mở (hoặc tạo mới) file database SQLite. */
         fprintf(stderr, "SQLite open error: %s\n", sqlite3_errmsg(conn));
         db_close();
         return -1;
     }
 
     /* Bật khóa ngoại (SQLite mặc định tắt mỗi lần mở kết nối mới). */
-    if (sqlite3_exec(conn, "PRAGMA foreign_keys = ON", NULL, NULL, NULL) != SQLITE_OK) {
+    if (sqlite3_exec(conn, "PRAGMA foreign_keys = ON", NULL, NULL, NULL) != SQLITE_OK) { /* Chạy lệnh PRAGMA bật ràng buộc khóa ngoại. */
         db_close();
         return -1;
     }
 
     /* Nếu bảng users đã có (server restart trên DB cũ) -> dùng luôn. */
-    int has_users = has_users_table();
+    int has_users = has_users_table(); /* Kiểm tra bảng users đã tồn tại trong sqlite_master chưa. */
     if (has_users < 0) { db_close(); return -1; }
     if (has_users == 1) {
         return 0;
     }
 
     /* DB mới -> đọc và chạy schema.sql tạo 4 bảng. */
-    char *schema = read_file_text(schema_path);
+    char *schema = read_file_text(schema_path); /* Đọc toàn bộ file schema.sql vào vùng nhớ heap. */
     if (schema == NULL) {
         fprintf(stderr, "Cannot read schema: %s\n", schema_path);
-        db_close();
+        db_close(); /* Đóng kết nối SQLite trước khi trả lỗi. */
         return -1;
     }
 
-    int rc = sqlite3_exec(conn, schema, NULL, NULL, NULL);
+    int rc = sqlite3_exec(conn, schema, NULL, NULL, NULL); /* Chạy toàn bộ script SQL trong schema.sql để tạo bảng. */
     free(schema);
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Schema init error: %s\n", sqlite3_errmsg(conn));
-        db_close();
+        db_close(); /* Đóng kết nối SQLite khi nạp schema thất bại. */
         return -1;
     }
     return 0;
@@ -116,7 +116,7 @@ sqlite3 *db_handle(void) { return conn; }
  */
 void db_close(void) {
     if (conn != NULL) {
-        sqlite3_close(conn);
+        sqlite3_close(conn); /* Đóng kết nối SQLite và giải phóng tài nguyên DB. */
         conn = NULL;
     }
 }
@@ -131,7 +131,7 @@ void db_close(void) {
  */
 sqlite3_stmt *db_prepare(const char *sql) {
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL) != SQLITE_OK) { /* Dịch chuỗi SQL thành statement sẵn sàng bind/chạy. */
         fprintf(stderr, "SQLite prepare error: %s\n", sqlite3_errmsg(conn));
         return NULL;
     }
@@ -147,8 +147,8 @@ sqlite3_stmt *db_prepare(const char *sql) {
  * @return RESULT_OK nếu `SQLITE_DONE`; CONFLICT nếu vi phạm ràng buộc; IO_ERROR nếu lỗi khác.
  */
 Result db_finish_write(sqlite3_stmt *stmt) {
-    int step = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
+    int step = sqlite3_step(stmt); /* Thực thi câu INSERT/UPDATE/DELETE đã bind đủ tham số. */
+    sqlite3_finalize(stmt);        /* Luôn hủy statement sau khi chạy xong (kể cả khi lỗi). */
     if (step == SQLITE_DONE) return RESULT_OK;
     if (step == SQLITE_CONSTRAINT) return CONFLICT;
     return IO_ERROR;
@@ -162,7 +162,7 @@ Result db_finish_write(sqlite3_stmt *stmt) {
  * @return RESULT_OK nếu mở được; IO_ERROR nếu SQLite lỗi.
  */
 Result db_begin(void) {
-    if (sqlite3_exec(conn, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+    if (sqlite3_exec(conn, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) { /* Bắt đầu transaction SQLite. */
         return IO_ERROR;
     }
     return RESULT_OK;
@@ -178,12 +178,12 @@ Result db_begin(void) {
  */
 Result db_end(Result r) {
     /* Mọi câu ghi đều tốt thì lưu thật xuống file DB. */
-    if (r == RESULT_OK && sqlite3_exec(conn, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+    if (r == RESULT_OK && sqlite3_exec(conn, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) { /* Lưu vĩnh viễn mọi thay đổi xuống DB. */
         r = IO_ERROR;
     }
     /* Có lỗi ở bất kỳ bước nào thì bỏ hết, DB trở lại như trước BEGIN. */
     if (r != RESULT_OK) {
-        sqlite3_exec(conn, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_exec(conn, "ROLLBACK", NULL, NULL, NULL); /* Hoàn tác toàn bộ các câu ghi từ lúc BEGIN. */
     }
     return r;
 }

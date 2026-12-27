@@ -48,10 +48,10 @@ Result lock_acquire(int64_t id, LockMode mode, int client) {
     for (int i = 0; i < MAX_LOCKS; ++i) {
         if (!locks[i].used || (mode == LOCK_READ && locks[i].mode == LOCK_READ)) continue;
         int inside = 0;
-        Result r = resource_is_descendant(id, locks[i].id, &inside);
+        Result r = resource_is_descendant(id, locks[i].id, &inside); /* Kiểm id có nằm trong cây đang khóa không. */
         if (r != RESULT_OK) return r;
         if (inside) return BUSY;
-        r = resource_is_descendant(locks[i].id, id, &inside);
+        r = resource_is_descendant(locks[i].id, id, &inside); /* Kiểm cây đang khóa có nằm trong id không. */
         if (r != RESULT_OK) return r;
         if (inside) return BUSY;
     }
@@ -97,10 +97,10 @@ Result lock_busy_tree(int64_t root, int *busy) {
     for (int i = 0; i < MAX_LOCKS; ++i) {
         if (locks[i].used) {
             int inside = 0;
-            Result r = resource_is_descendant(locks[i].id, root, &inside);
+            Result r = resource_is_descendant(locks[i].id, root, &inside); /* Khóa nằm dưới root -> bận. */
             if (r != RESULT_OK) return r;
             if (inside) { *busy = 1; return RESULT_OK; }
-            r = resource_is_descendant(root, locks[i].id, &inside);
+            r = resource_is_descendant(root, locks[i].id, &inside); /* root nằm dưới khóa -> bận. */
             if (r != RESULT_OK) return r;
             if (inside) { *busy = 1; return RESULT_OK; }
         }
@@ -124,7 +124,7 @@ Result reservation_acquire(int64_t parent, const char *name, int client) {
     for (int i = 0; i < MAX_LOCKS; ++i) {
         if (!locks[i].used) continue;
         int inside = 0;
-        Result r = resource_is_descendant(parent, locks[i].id, &inside);
+        Result r = resource_is_descendant(parent, locks[i].id, &inside); /* Kiểm thư mục cha có đang nằm trong cây bị khóa không. */
         if (r != RESULT_OK) return r;
         if (inside) return BUSY;
     }
@@ -193,7 +193,7 @@ Result reservation_busy_tree(int64_t root, int *busy) {
     for (int i = 0; i < MAX_RESERVES; ++i) {
         if (reserves[i].used) {
             int inside = 0;
-            Result r = resource_is_descendant(reserves[i].parent, root, &inside);
+            Result r = resource_is_descendant(reserves[i].parent, root, &inside); /* Kiểm đặt chỗ nằm dưới cây root không. */
             if (r != RESULT_OK) return r;
             if (inside) { *busy = 1; return RESULT_OK; }
         }

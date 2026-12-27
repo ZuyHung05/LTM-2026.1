@@ -51,7 +51,7 @@ static int parse_port(const char *text) {
 int main(int argc, char **argv) {
     int port = 1234;
     if (argc >= 2) {
-        port = parse_port(argv[1]);
+        port = parse_port(argv[1]); /* Đổi chuỗi cổng sang số 1..65535 (-1 nếu sai). */
     }
     if (port < 0) {
         fprintf(stderr, "Port khong hop le\n");
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         db_path = argv[2];
     }
     char default_schema[512];
-    find_schema_path(argv[0], default_schema, sizeof(default_schema));
+    find_schema_path(argv[0], default_schema, sizeof(default_schema)); /* Tìm đường dẫn database/schema.sql cạnh file chạy. */
     const char *schema_path = default_schema;
     if (argc >= 4) {
         schema_path = argv[3];
@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
     }
     /* SO_REUSEADDR: khởi động lại server ngay được, không phải chờ cổng cũ hết TIME_WAIT. */
     if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0 ||
-        set_nonblocking(listen_fd) < 0) {
+        set_nonblocking(listen_fd) < 0) { /* Bật cờ O_NONBLOCK để accept() không bao giờ chặn server. */
         perror("listener setup");
         close(listen_fd);
         return 1;
@@ -105,10 +105,11 @@ int main(int argc, char **argv) {
     }
 
     /* 2. Khởi tạo bảng client, mở SQLite và tạo thư mục lưu file. */
-    clients_init();
-    if (db_open(db_path, schema_path) < 0 || storage_init() != RESULT_OK) {
+    clients_init(); /* Reset toàn bộ 30 slot client về trống (fd = -1). */
+    if (db_open(db_path, schema_path) < 0 || /* Mở SQLite, bật WAL/FK và chạy schema.sql. */
+        storage_init() != RESULT_OK) {       /* Tạo sẵn thư mục storage/, storage/tmp/, storage/blobs/. */
         close(listen_fd);
-        db_close();
+        db_close(); /* Đóng kết nối SQLite an toàn. */
         return 1;
     }
 
@@ -116,9 +117,9 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     /* 3. Chạy vòng lặp select() phục vụ nhiều client; thoát ra thì đóng sạch. */
-    int status = run_server_loop(listen_fd);
+    int status = run_server_loop(listen_fd); /* Vòng sự kiện select() phục vụ tối đa 30 client tới khi dừng. */
     close(listen_fd);
-    db_close();
+    db_close(); /* Đóng SQLite trước khi kết thúc tiến trình. */
     if (status < 0) {
         return 1;
     }

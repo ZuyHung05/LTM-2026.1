@@ -61,6 +61,7 @@ int set_nonblocking(int fd) {
  * @return 0 nếu xử lý an toàn và giữ kết nối; -1 nếu gặp frame sai định dạng hoặc lỗi phải đóng.
  */
 static int dispatch_buffer(Client *c) {
+    /* Lặp tối đa 16 frame/lượt khi send_buf còn đủ chỗ cho 1 RESPONSE (stream_capacity dồn send_buf). */
     for (int i = 0; i < 16 && stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX; ++i) {
         if (c->copy_job != NULL) {
             break; /* Đang chạy COPY thì đợi xong mới đọc lệnh tiếp theo. */
@@ -68,7 +69,7 @@ static int dispatch_buffer(Client *c) {
 
         Frame f;
         size_t consumed = 0;
-        FrameParseResult st = frame_peek(c->recv_buf, c->recv_len, &f, &consumed);
+        FrameParseResult st = frame_peek(c->recv_buf, c->recv_len, &f, &consumed); /* Kiểm tra 5B header + payload đủ 1 frame chưa. */
         if (st == FRAME_INVALID) {
             return -1;
         }
@@ -77,7 +78,7 @@ static int dispatch_buffer(Client *c) {
         }
 
         /* Gọi command_dispatch TRƯỚC khi memmove vì f.payload đang trỏ vào c->recv_buf. */
-        if (command_dispatch(c, &f) < 0) {
+        if (command_dispatch(c, &f) < 0) { /* Phân loại REQUEST/FILE_DATA/FILE_END và chạy lệnh tương ứng. */
             return -1;
         }
 
@@ -97,7 +98,7 @@ static int dispatch_buffer(Client *c) {
 static int run_copy(Client *c) {
     int done = 0;
     int64_t created_id = 0;
-    Result r = copy_step(c, &done, &created_id);
+    Result r = copy_step(c, &done, &created_id); /* Copy thêm 1 khúc 64 KiB, 1 thư mục hoặc publish DB cuối. */
     if (r == RESULT_OK && !done) {
         return 0; /* Còn dữ liệu, lượt sau làm tiếp. */
     }
@@ -107,9 +108,9 @@ static int run_copy(Client *c) {
     if (r == RESULT_OK) {
         audit_id = created_id;
     }
-    copy_cleanup(c);
+    copy_cleanup(c); /* Đóng file, xóa blob dở nếu lỗi, nhả LOCK_READ và free copy_job. */
     c->copy_source_id = 0;
-    return command_finish(c, "COPY", r, audit_id);
+    return command_finish(c, "COPY", r, audit_id); /* Ghi audit "COPY" và xếp 1 RESPONSE cuối vào send_buf. */
 }
 
 /**
@@ -122,8 +123,8 @@ static int has_pending_work(Client *c) {
     Frame f;
     size_t n;
     if (c->copy_job != NULL) return 1;
-    return stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX &&
-           frame_peek(c->recv_buf, c->recv_len, &f, &n) == FRAME_READY;
+    return stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX && /* Dồn send_buf và kiểm đủ chỗ chứa RESPONSE. */
+           frame_peek(c->recv_buf, c->recv_len, &f, &n) == FRAME_READY; /* Kiểm trong recv_buf còn frame đủ chưa. */
 }
 
 /**
@@ -138,7 +139,10 @@ static void accept_client(int listener) {
     if (fd < 0) return;
     int on = 1; /* Gửi ngay frame nhỏ, không chờ gom (Nagle); nếu không mỗi file nhỏ trễ ~40 ms. */
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    if (set_nonblocking(fd) < 0 || client_add(fd) < 0) close(fd);
+    if (set_nonblocking(fd) < 0 || /* Đặt socket client mới sang O_NONBLOCK. */
+        client_add(fd) < 0) {      /* Cấp 1 slot trống trong mảng clients[30] (trả -1 nếu đầy). */
+        close(fd);
+    }
 }
 
 /**
@@ -165,10 +169,11 @@ static int receive_data(Client *c) {
  * @return 0 nếu ghi bình thường hoặc chờ lượt writable sau; -1 nếu lỗi socket/transfer cần đóng.
  */
 static int send_data(Client *c) {
-    if (stream_flush(c) < 0) return -1;
+    if (stream_flush(c) < 0) return -1; /* Xả tiếp byte trong send_buf ra socket (xử lý partial send). */
     /* Đang download và còn đủ chỗ cho một khúc nữa thì đọc tiếp từ đĩa. */
-    if (transfer_wants_writable(c) && stream_capacity(c) >= HEADER_SIZE + DATA_MAX)
-        return transfer_on_writable(c);
+    if (transfer_wants_writable(c) &&                 /* Kiểm client có đang download file không. */
+        stream_capacity(c) >= HEADER_SIZE + DATA_MAX) /* Dồn send_buf và kiểm đủ 5B + 64 KiB trống. */
+        return transfer_on_writable(c);               /* Đọc thêm 1 khúc 64 KiB (hoặc FILE_END) xếp vào send_buf. */
     return 0;
 }
 
@@ -206,32 +211,32 @@ int run_server_loop(int listener) {
 
             /* 1a. Nếu client đang chạy COPY lớn, copy thêm 1 bước nhỏ rồi nhường CPU. */
             if (c->copy_job != NULL) {
-                if (run_copy(c) < 0) {
-                    client_remove(i);
+                if (run_copy(c) < 0) { /* Chạy 1 bước copy 64 KiB; xong thì dọn và xếp RESPONSE. */
+                    client_remove(i);  /* Dọn copy/transfer/lock, đóng socket và giải phóng slot. */
                     continue;
                 }
             }
 
             /* 1b. Tách và xử lý các frame TLP đã nhận đủ trong recv_buf. */
-            if (dispatch_buffer(c) < 0) {
-                client_remove(i);
+            if (dispatch_buffer(c) < 0) { /* Bóc tối đa 16 frame đủ trong recv_buf và chạy lệnh. */
+                client_remove(i);         /* Lỗi frame/gửi -> dọn tài nguyên và đóng socket. */
                 continue;
             }
 
             /* 1c. Nếu vẫn còn việc trong RAM (copy chưa xong hoặc còn frame chờ) thì select() không ngủ. */
-            if (has_pending_work(c)) {
+            if (has_pending_work(c)) { /* Kiểm còn copy_job hoặc frame đủ sẵn trong recv_buf không. */
                 has_work = 1;
             }
 
             /* 1d. Chỉ đăng ký đọc khi recv_buf còn chỗ VÀ send_buf đủ chỗ cho 1 RESPONSE (backpressure). */
             int recv_has_space = (c->recv_len < BUFFER_CAP);
-            int send_has_space = (stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX);
+            int send_has_space = (stream_capacity(c) >= HEADER_SIZE + CONTROL_MAX); /* Dồn send_buf và trả số byte trống. */
             if (recv_has_space && send_has_space) {
                 FD_SET(c->fd, &reads);
             }
 
             /* 1e. Chỉ đăng ký ghi khi có dữ liệu chờ gửi hoặc đang download (tránh CPU 100%). */
-            int need_send = (c->send_len > 0 || transfer_wants_writable(c));
+            int need_send = (c->send_len > 0 || transfer_wants_writable(c)); /* Còn byte gửi hoặc đang download. */
             if (need_send) {
                 FD_SET(c->fd, &writes);
             }
@@ -261,24 +266,24 @@ int run_server_loop(int listener) {
 
             /* 3a. Ưu tiên xả send_buf (và nạp tiếp khúc download) trước. */
             if (FD_ISSET(c->fd, &writes)) {
-                if (send_data(c) < 0) {
-                    client_remove(i);
+                if (send_data(c) < 0) { /* Xả send_buf và đọc thêm khúc download nếu cần. */
+                    client_remove(i);   /* Gửi lỗi -> dọn slot và đóng socket. */
                     continue;
                 }
             }
 
             /* 3b. Đọc thêm byte mới từ socket vào cuối recv_buf (sẽ tách frame ở đầu lượt sau). */
             if (FD_ISSET(c->fd, &reads)) {
-                if (receive_data(c) < 0) {
-                    client_remove(i);
+                if (receive_data(c) < 0) { /* Đọc non-blocking vào cuối c->recv_buf. */
+                    client_remove(i);      /* EOF hoặc lỗi socket -> dọn slot và đóng socket. */
                     continue;
                 }
             }
         }
-        if (FD_ISSET(listener, &reads)) accept_client(listener);
+        if (FD_ISSET(listener, &reads)) accept_client(listener); /* Nhận kết nối TCP mới và gắn vào bảng clients. */
     }
 
-    for (int i = 0; i < MAX_CLIENTS; ++i) client_remove(i);
+    for (int i = 0; i < MAX_CLIENTS; ++i) client_remove(i); /* Dọn sạch toàn bộ client trước khi tắt server. */
     if (stopped) {
         return 0;
     }

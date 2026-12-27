@@ -166,8 +166,9 @@ static int build_args(const char *cmd, char *rest, cJSON *args) {
  */
 static int send_frame(int fd, uint8_t type, const void *payload, uint32_t len) {
     uint8_t header[HEADER_SIZE];
-    frame_header(header, type, len);
-    if (send_all(fd, header, HEADER_SIZE) < 0 || send_all(fd, payload, len) < 0) {
+    frame_header(header, type, len); /* Đóng 5B header TLP (1B type + 4B độ dài big-endian). */
+    if (send_all(fd, header, HEADER_SIZE) < 0 || /* Gửi lặp cho tới khi đủ 5B header. */
+        send_all(fd, payload, len) < 0) {        /* Gửi nối tiếp cho tới khi đủ `len` byte payload. */
         return -1;
     }
     return 0;
@@ -183,10 +184,10 @@ static int send_frame(int fd, uint8_t type, const void *payload, uint32_t len) {
  */
 static int recv_frame(int fd, char *buf, uint32_t *len) {
     uint8_t header[HEADER_SIZE];
-    if (recv_all(fd, header, HEADER_SIZE) < 0) return -1;
+    if (recv_all(fd, header, HEADER_SIZE) < 0) return -1; /* Đọc đủ 5B header TLP từ dòng TCP. */
     memcpy(len, header + 1, 4);
     *len = ntohl(*len);
-    if (*len > DATA_MAX || recv_all(fd, buf, *len) < 0) return -1;
+    if (*len > DATA_MAX || recv_all(fd, buf, *len) < 0) return -1; /* Đọc đủ `len` byte payload vào `buf`. */
     buf[*len] = '\0';
     return header[0];
 }
@@ -300,8 +301,8 @@ static int upload_file(int fd, const char *path) {
     }
     cJSON_AddStringToObject(args, "name", file_name);
     cJSON_AddNumberToObject(args, "size", (double)size);
-    int rc = send_request(fd, "UPLOAD_BEGIN", args, &reply);
-    int ready = is_ok(reply);
+    int rc = send_request(fd, "UPLOAD_BEGIN", args, &reply); /* Gửi REQUEST xin upload và nhận RESPONSE READY. */
+    int ready = is_ok(reply);                                /* Kiểm trường "ok": true trong JSON phản hồi. */
     cJSON_Delete(reply);
     if (rc < 0 || !ready) {
         fclose(file);
@@ -315,18 +316,19 @@ static int upload_file(int fd, const char *path) {
     size_t n;
     while (rc == 0 && (n = fread(buf, 1, DATA_MAX, file)) > 0) {
         EVP_DigestUpdate(hash, buf, n);
-        rc = send_frame(fd, FILE_DATA, buf, (uint32_t)n);
+        rc = send_frame(fd, FILE_DATA, buf, (uint32_t)n); /* Gửi 1 frame FILE_DATA (5B header + n byte nhị phân). */
         done += n;
-        show_progress(done, size);
+        show_progress(done, size); /* In tiến độ tải lên mỗi 64 MiB và lúc hoàn tất. */
     }
     fclose(file);
 
     /* 4. Báo hết file và chờ server kiểm tra. */
-    make_file_end(hash, done, buf, sizeof(buf));
+    make_file_end(hash, done, buf, sizeof(buf)); /* Kết thúc SHA-256 và tạo JSON {"size","sha256"}. */
     EVP_MD_CTX_free(hash);
     uint32_t len;
-    if (rc < 0 || send_frame(fd, FILE_END, buf, (uint32_t)strlen(buf)) < 0 ||
-        recv_frame(fd, buf, &len) != RESPONSE)
+    if (rc < 0 ||
+        send_frame(fd, FILE_END, buf, (uint32_t)strlen(buf)) < 0 || /* Gửi frame FILE_END chốt kích thước & hash. */
+        recv_frame(fd, buf, &len) != RESPONSE)                      /* Chờ nhận đúng 1 frame RESPONSE cuối từ server. */
         return -1;
     printf("%s\n", buf);
     return 0;
@@ -363,8 +365,8 @@ static int download_file(int fd, int64_t id, const char *path) {
     /* Bước 2: Gửi DOWNLOAD_BEGIN {id} để server kiểm tra quyền đọc, giữ khóa LOCK_READ và trả metadata. */
     cJSON *args = cJSON_CreateObject(), *reply = NULL;
     cJSON_AddNumberToObject(args, "id", (double)id);
-    int rc = send_request(fd, "DOWNLOAD_BEGIN", args, &reply);
-    int ready = is_ok(reply);
+    int rc = send_request(fd, "DOWNLOAD_BEGIN", args, &reply); /* Gửi REQUEST xin tải file và nhận metadata. */
+    int ready = is_ok(reply);                                  /* Kiểm trường "ok": true trong phản hồi. */
     const cJSON *data = cJSON_GetObjectItemCaseSensitive(reply, "data");
     const cJSON *size_item = cJSON_GetObjectItemCaseSensitive(data, "size");
     uint64_t size = 0;
@@ -388,16 +390,16 @@ static int download_file(int fd, int64_t id, const char *path) {
     char buf[DATA_MAX + 1], expected[256];
     uint32_t len;
     int type, write_error = 0;
-    while ((type = recv_frame(fd, buf, &len)) == FILE_DATA) {
+    while ((type = recv_frame(fd, buf, &len)) == FILE_DATA) { /* Nhận từng frame FILE_DATA (<= 64 KiB) từ server. */
         if (fwrite(buf, 1, len, file) != len) write_error = 1;
         EVP_DigestUpdate(hash, buf, len);
         done += len;
-        show_progress(done, size);
+        show_progress(done, size); /* In tiến độ tải về mỗi 64 MiB và lúc hoàn tất. */
     }
 
     /* Đóng tệp (kiểm tra lỗi flush cuối cùng) và tạo chuỗi JSON `{"size":...,"sha256":"..."}` do client tự tính. */
     if (fclose(file) != 0) write_error = 1;
-    make_file_end(hash, done, expected, sizeof(expected));
+    make_file_end(hash, done, expected, sizeof(expected)); /* Kết xuất JSON {"size","sha256"} để so với FILE_END của server. */
     EVP_MD_CTX_free(hash);
 
     /* Bước 4: Xác thực toàn vẹn và hoàn tất lưu tệp.
@@ -455,7 +457,7 @@ int main(int argc, char **argv) {
     addr.sin_family = AF_INET;
     int port = -1;
     if (argc == 3) {
-        port = parse_port(argv[2]);
+        port = parse_port(argv[2]); /* Đổi chuỗi cổng sang số 1..65535 (-1 nếu sai). */
     }
     if (port < 0 || inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1) {
         fprintf(stderr, "Usage: ./client <IPAddress> <PortNumber>\n");
@@ -482,7 +484,7 @@ int main(int argc, char **argv) {
 
         /* Tách từ khóa lệnh đầu tiên; bỏ qua dòng trống và dừng nếu người dùng nhập QUIT. */
         char *rest = line;
-        if (!take_token(&rest, cmd, sizeof(cmd))) continue;
+        if (!take_token(&rest, cmd, sizeof(cmd))) continue; /* Cắt từ đầu vào `cmd` và đẩy `rest` sang tham số sau. */
         if (strcmp(cmd, "QUIT") == 0) break;
 
         /* Nhánh 3a: Lệnh UPLOAD <local_path> (tải tệp lên thư mục hiện hành trên server). */
@@ -524,14 +526,14 @@ int main(int argc, char **argv) {
 
         /* Nhánh 3c: Các lệnh điều khiển JSON (LOGIN, LIST, MKDIR, GRANT, SEARCH, ...). */
         cJSON *args = cJSON_CreateObject(), *reply = NULL;
-        if (!build_args(cmd, rest, args)) {
+        if (!build_args(cmd, rest, args)) { /* Đổi chuỗi tham số `rest` thành các trường JSON trong `args`. */
             printf("Sai cu phap\n");
             cJSON_Delete(args);
             continue;
         }
 
         /* Đóng gói CONTROL_REQ theo khung TLP, gửi lên server và đọc CONTROL_RESP (send_request tự giải phóng args). */
-        int rc = send_request(fd, cmd, args, &reply);
+        int rc = send_request(fd, cmd, args, &reply); /* Gửi frame REQUEST, chờ RESPONSE, in ra màn hình và parse `reply`. */
         cJSON_Delete(reply);
         if (rc < 0) {
             fprintf(stderr, "Mat ket noi toi server\n");

@@ -53,13 +53,13 @@ void client_remove(int index) {
 
     /* 1. Bỏ việc đang làm dở (COPY, upload, download) và ghi audit là bị ngắt. */
     if (c->copy_job != NULL) {
-        audit_log(c->user_id, "COPY", c->copy_source_id, IO_ERROR, "DISCONNECTED");
-        copy_cleanup(c);
+        audit_log(c->user_id, "COPY", c->copy_source_id, IO_ERROR, "DISCONNECTED"); /* Ghi nhật ký COPY bị đứt kết nối. */
+        copy_cleanup(c); /* Đóng file, xóa blob dở, nhả khóa đọc và free copy_job. */
     }
-    transfer_abort(c);
+    transfer_abort(c); /* Ghi audit lỗi và dọn sạch phiên upload/download dở (nếu có). */
 
     /* 2. Nhả mọi khóa và tên đang giữ, nếu không người khác sẽ bị BUSY mãi. */
-    lock_release_client(index);
+    lock_release_client(index); /* Gỡ toàn bộ khóa đọc/ghi và tên đặt chỗ thuộc slot này. */
 
     /* 3. Đóng socket rồi trả ô này về trạng thái trống. */
     if (c->fd >= 0) {
@@ -109,12 +109,12 @@ int frame_enqueue(Client *c, uint8_t type, const void *payload, uint32_t len) {
     }
 
     /* 2. Phải đủ chỗ cho cả frame; không bao giờ xếp nửa frame. */
-    if (stream_capacity(c) < HEADER_SIZE + len) {
+    if (stream_capacity(c) < HEADER_SIZE + len) { /* Dồn send_buf về đầu và kiểm tra đủ byte trống chưa. */
         return -1;
     }
 
     /* 3. Ghi 5 byte header rồi tới nội dung. Việc gửi thật do stream_flush() làm sau. */
-    frame_header(c->send_buf + c->send_len, type, len);
+    frame_header(c->send_buf + c->send_len, type, len); /* Mã hóa 1B type + 4B len big-endian vào cuối send_buf. */
     if (len > 0) {
         memcpy(c->send_buf + c->send_len + HEADER_SIZE, payload, len);
     }

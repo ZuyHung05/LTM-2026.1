@@ -54,7 +54,7 @@ int optional_id(const cJSON *args, const char *key, int64_t fallback, int64_t *o
         *out = fallback;
         return 1;
     }
-    return json_id(args, key, out);
+    return json_id(args, key, out); /* Có trường `key` -> kiểm tra phải là số nguyên >= 1. */
 }
 
 /**
@@ -79,7 +79,7 @@ const char *json_text(const cJSON *args, const char *key) {
  */
 int page_args(const cJSON *args, int max_limit, int *limit, int64_t *after_id) {
     int64_t n = 0;
-    if (!optional_id(args, "limit", 20, &n) || n > max_limit) {
+    if (!optional_id(args, "limit", 20, &n) || n > max_limit) { /* Đọc limit (mặc định 20), không vượt max_limit. */
         return 0;
     }
     *limit = (int)n;
@@ -90,7 +90,7 @@ int page_args(const cJSON *args, int max_limit, int *limit, int64_t *after_id) {
         *after_id = 0;
         return 1;
     }
-    return optional_id(args, "after_id", 0, after_id);
+    return optional_id(args, "after_id", 0, after_id); /* Đọc con trỏ trang sau (mặc định 0). */
 }
 
 /**
@@ -148,16 +148,16 @@ static const char *result_name(Result r) {
 Result audit_log(int64_t user_id, const char *action, int64_t resource_id, Result result,
                  const char *detail) {
     Result r = IO_ERROR;
-    sqlite3_stmt *stmt = db_prepare("INSERT INTO audit_logs(user_id, action, resource_id, result, "
+    sqlite3_stmt *stmt = db_prepare("INSERT INTO audit_logs(user_id, action, resource_id, result, " /* Biên dịch câu SQL INSERT. */
                                     "detail) VALUES(?, ?, ?, ?, ?)");
     if (stmt != NULL) {
         /* Dấu ? nào không bind thì SQLite tự hiểu là NULL. */
-        if (user_id > 0) sqlite3_bind_int64(stmt, 1, user_id);
-        sqlite3_bind_text(stmt, 2, action, -1, SQLITE_TRANSIENT);
-        if (resource_id > 0) sqlite3_bind_int64(stmt, 3, resource_id);
-        sqlite3_bind_text(stmt, 4, result_name(result), -1, SQLITE_TRANSIENT);
-        if (detail != NULL) sqlite3_bind_text(stmt, 5, detail, -1, SQLITE_TRANSIENT);
-        r = db_finish_write(stmt);
+        if (user_id > 0) sqlite3_bind_int64(stmt, 1, user_id);                               /* Gán user_id vào `?` thứ 1. */
+        sqlite3_bind_text(stmt, 2, action, -1, SQLITE_TRANSIENT);                            /* Gán tên hành động vào `?` thứ 2. */
+        if (resource_id > 0) sqlite3_bind_int64(stmt, 3, resource_id);                       /* Gán resource_id vào `?` thứ 3. */
+        sqlite3_bind_text(stmt, 4, result_name(result), -1, SQLITE_TRANSIENT);               /* Gán mã kết quả vào `?` thứ 4. */
+        if (detail != NULL) sqlite3_bind_text(stmt, 5, detail, -1, SQLITE_TRANSIENT);        /* Gán ghi chú thêm vào `?` thứ 5. */
+        r = db_finish_write(stmt); /* Thực thi câu ghi SQLite và tự finalize statement. */
     }
     if (r != RESULT_OK) {
         fprintf(stderr, "Audit failed: action=%s code=%s\n", action, result_name(result));
@@ -201,7 +201,7 @@ int command_respond(Client *c, Result r, cJSON *data) {
     if (strlen(json) > CONTROL_MAX) {
         text = "{\"ok\":false,\"code\":\"TOO_LARGE\",\"message\":\"Giảm limit và thử lại\"}";
     }
-    int rc = frame_enqueue(c, RESPONSE, text, (uint32_t)strlen(text));
+    int rc = frame_enqueue(c, RESPONSE, text, (uint32_t)strlen(text)); /* Đóng gói 5B header + JSON RESPONSE vào send_buf. */
     free(json);
     return rc;
 }
@@ -216,13 +216,13 @@ int command_respond(Client *c, Result r, cJSON *data) {
  * @return 0 nếu xếp được RESPONSE; -1 nếu phải đóng kết nối.
  */
 int command_finish(Client *c, const char *action, Result r, int64_t id) {
-    audit_log(c->user_id, action, id, r, NULL);
+    audit_log(c->user_id, action, id, r, NULL); /* Ghi 1 dòng nhật ký vào bảng audit_logs. */
     cJSON *data = NULL;
     if (r == RESULT_OK) {
         data = cJSON_CreateObject();
         cJSON_AddNumberToObject(data, "id", (double)id);
     }
-    return command_respond(c, r, data);
+    return command_respond(c, r, data); /* Đóng gói JSON kết quả và xếp frame RESPONSE vào send_buf. */
 }
 
 /* ==================== 3. Điều phối lệnh ==================== */
@@ -249,39 +249,39 @@ static Result run_command(Client *c, const char *cmd, const cJSON *args, cJSON *
     }
 
     /* Tài khoản: auth/auth.c */
-    if (strcmp(cmd, "REGISTER") == 0) return handle_register(c, args, data);
-    if (strcmp(cmd, "LOGIN") == 0) return handle_login(c, args, data);
-    if (strcmp(cmd, "LOGOUT") == 0) return handle_logout(c);
-    if (strcmp(cmd, "GET_PROFILE") == 0) return handle_get_profile(c, data);
-    if (strcmp(cmd, "UPDATE_PROFILE") == 0) return handle_update_profile(c, args, data);
-    if (strcmp(cmd, "CHANGE_PASSWORD") == 0) return handle_change_password(c, args);
+    if (strcmp(cmd, "REGISTER") == 0) return handle_register(c, args, data);              /* Tạo tài khoản mới + thư mục gốc. */
+    if (strcmp(cmd, "LOGIN") == 0) return handle_login(c, args, data);                    /* Xác thực mật khẩu và mở phiên. */
+    if (strcmp(cmd, "LOGOUT") == 0) return handle_logout(c);                              /* Hủy truyền dở và xóa phiên hiện tại. */
+    if (strcmp(cmd, "GET_PROFILE") == 0) return handle_get_profile(c, data);              /* Lấy thông tin user đang đăng nhập. */
+    if (strcmp(cmd, "UPDATE_PROFILE") == 0) return handle_update_profile(c, args, data);  /* Đổi tên hiển thị của user. */
+    if (strcmp(cmd, "CHANGE_PASSWORD") == 0) return handle_change_password(c, args);      /* Kiểm mật khẩu cũ và cập nhật hash mới. */
 
     /* File và thư mục: resources/resource.c, copy/copy.c */
-    if (strcmp(cmd, "CWD") == 0) return handle_cwd(c, args, data);
-    if (strcmp(cmd, "LIST") == 0) return handle_list(c, args, data);
-    if (strcmp(cmd, "MKDIR") == 0) return handle_mkdir(c, args, data);
-    if (strcmp(cmd, "RENAME") == 0) return handle_rename(c, args, data);
-    if (strcmp(cmd, "DELETE") == 0) return handle_delete(c, args, data);
-    if (strcmp(cmd, "MOVE") == 0) return handle_move(c, args, data);
-    if (strcmp(cmd, "COPY") == 0) return handle_copy(c, args);
+    if (strcmp(cmd, "CWD") == 0) return handle_cwd(c, args, data);        /* Đổi thư mục làm việc hiện tại của phiên. */
+    if (strcmp(cmd, "LIST") == 0) return handle_list(c, args, data);      /* Liệt kê con trong thư mục (có phân trang). */
+    if (strcmp(cmd, "MKDIR") == 0) return handle_mkdir(c, args, data);    /* Tạo thư mục con mới. */
+    if (strcmp(cmd, "RENAME") == 0) return handle_rename(c, args, data);  /* Đổi tên file hoặc thư mục. */
+    if (strcmp(cmd, "DELETE") == 0) return handle_delete(c, args, data);  /* Xóa file hoặc đệ quy cả cây thư mục. */
+    if (strcmp(cmd, "MOVE") == 0) return handle_move(c, args, data);      /* Di chuyển file/thư mục sang cha khác. */
+    if (strcmp(cmd, "COPY") == 0) return handle_copy(c, args);            /* Khởi tạo job copy không chặn (chạy qua select). */
 
     /* Tìm kiếm: resources/search.c */
-    if (strcmp(cmd, "SEARCH") == 0) return handle_search(c, args, data);
-    if (strcmp(cmd, "LIST_SHARED") == 0) return handle_list_shared(c, args, data);
-    if (strcmp(cmd, "LIST_PUBLIC") == 0) return handle_list_public(c, args, data);
+    if (strcmp(cmd, "SEARCH") == 0) return handle_search(c, args, data);            /* Tìm theo tên trong các mục user có quyền đọc. */
+    if (strcmp(cmd, "LIST_SHARED") == 0) return handle_list_shared(c, args, data);  /* Liệt kê mục người khác chia sẻ cho mình. */
+    if (strcmp(cmd, "LIST_PUBLIC") == 0) return handle_list_public(c, args, data);  /* Liệt kê mục công khai (PUBLIC). */
 
     /* Phân quyền: permissions/acl.c */
-    if (strcmp(cmd, "GET_ACL") == 0) return handle_get_acl(c, args, data);
-    if (strcmp(cmd, "SET_VISIBILITY") == 0) return handle_set_visibility(c, args, data);
-    if (strcmp(cmd, "GRANT") == 0) return handle_grant(c, args, data);
-    if (strcmp(cmd, "REVOKE") == 0) return handle_revoke(c, args, data);
+    if (strcmp(cmd, "GET_ACL") == 0) return handle_get_acl(c, args, data);                /* Xem visibility và danh sách quyền chia sẻ. */
+    if (strcmp(cmd, "SET_VISIBILITY") == 0) return handle_set_visibility(c, args, data);  /* Đổi PRIVATE / PUBLIC (có thể đệ quy). */
+    if (strcmp(cmd, "GRANT") == 0) return handle_grant(c, args, data);                    /* Cấp quyền r/w/x cho user khác. */
+    if (strcmp(cmd, "REVOKE") == 0) return handle_revoke(c, args, data);                  /* Thu hồi quyền chia sẻ của user khác. */
 
     /* Truyền file: transfer/transfer.c. Truyền thư mục: transfer/manifest.c */
-    if (strcmp(cmd, "UPLOAD_BEGIN") == 0) return handle_upload_begin(c, args, data);
-    if (strcmp(cmd, "DOWNLOAD_BEGIN") == 0) return handle_download_begin(c, args, data);
-    if (strcmp(cmd, "CANCEL") == 0) return handle_cancel(c);
-    if (strcmp(cmd, "MANIFEST_PAGE") == 0) return handle_manifest_page(c, args, data);
-    if (strcmp(cmd, "GET_MANIFEST") == 0) return handle_get_manifest(c, args, data);
+    if (strcmp(cmd, "UPLOAD_BEGIN") == 0) return handle_upload_begin(c, args, data);      /* Kiểm quyền, giữ tên, mở file tạm sẵn sàng upload. */
+    if (strcmp(cmd, "DOWNLOAD_BEGIN") == 0) return handle_download_begin(c, args, data);  /* Kiểm quyền đọc, giữ LOCK_READ và mở blob tải về. */
+    if (strcmp(cmd, "CANCEL") == 0) return handle_cancel(c);                              /* Hủy lượt upload/download đang chạy. */
+    if (strcmp(cmd, "MANIFEST_PAGE") == 0) return handle_manifest_page(c, args, data);    /* Tạo sẵn cây thư mục theo từng trang khi upload folder. */
+    if (strcmp(cmd, "GET_MANIFEST") == 0) return handle_get_manifest(c, args, data);      /* Xuất danh sách DFS cây thư mục để download folder. */
 
     *action = "UNKNOWN_COMMAND";
     return BAD_REQUEST;
@@ -299,12 +299,12 @@ static int execute(Client *c, const char *cmd, const cJSON *args) {
     /* 1. Lưu trước người gọi và ID tài nguyên để ghi audit, vì LOGOUT sẽ xóa c->user_id. */
     int64_t user_id = c->user_id;
     int64_t resource_id = 0;
-    json_id(args, "id", &resource_id);
+    json_id(args, "id", &resource_id); /* Trích args.id nếu lệnh có tác động lên tài nguyên. */
 
     /* 2. Chạy lệnh. */
     cJSON *data = NULL;
     const char *action = NULL;
-    Result r = run_command(c, cmd, args, &data, &action);
+    Result r = run_command(c, cmd, args, &data, &action); /* Rẽ nhánh gọi đúng hàm handle_xxx theo tên lệnh. */
 
     /* COPY mới chỉ bắt đầu; vòng select() chạy tiếp và sẽ trả lời khi copy xong. */
     if (c->copy_job != NULL) {
@@ -316,18 +316,18 @@ static int execute(Client *c, const char *cmd, const cJSON *args) {
         user_id = c->user_id;
     }
     if (r == RESULT_OK && strcmp(cmd, "REGISTER") == 0) {
-        json_id(data, "id", &user_id);
-        json_id(data, "root_id", &resource_id);
+        json_id(data, "id", &user_id);          /* Lấy user_id vừa tạo để ghi audit. */
+        json_id(data, "root_id", &resource_id); /* Lấy ID thư mục gốc vừa tạo. */
     }
     if (r == RESULT_OK && strcmp(cmd, "MKDIR") == 0) {
-        json_id(data, "id", &resource_id);
+        json_id(data, "id", &resource_id); /* Lấy ID thư mục mới tạo. */
     }
 
     /* 4. Ghi audit (trừ PING) rồi trả lời. */
     if (strcmp(cmd, "PING") != 0) {
-        audit_log(user_id, action, resource_id, r, NULL);
+        audit_log(user_id, action, resource_id, r, NULL); /* Lưu nhật ký thao tác vào SQLite. */
     }
-    return command_respond(c, r, data);
+    return command_respond(c, r, data); /* Đóng gói JSON kết quả và xếp frame RESPONSE vào send_buf. */
 }
 
 /**
@@ -343,12 +343,12 @@ int command_dispatch(Client *c, const Frame *f) {
         return -1;
     }
     if (f->type == FILE_DATA || f->type == FILE_END) {
-        return transfer_on_frame(c, f);
+        return transfer_on_frame(c, f); /* Lưu khúc upload vào file tạm hoặc chốt SHA-256 khi FILE_END. */
     }
 
     /* 2. Còn lại là REQUEST: phải có dạng {"cmd": chuỗi, "args": object}. */
     cJSON *json = cJSON_ParseWithLength((const char *)f->payload, f->len);
-    const char *cmd = json_text(json, "cmd");
+    const char *cmd = json_text(json, "cmd"); /* Lấy tên lệnh dạng chuỗi (NULL nếu thiếu/sai kiểu). */
     const cJSON *args = cJSON_GetObjectItemCaseSensitive(json, "args");
 
     Result error = RESULT_OK;
@@ -361,10 +361,10 @@ int command_dispatch(Client *c, const Frame *f) {
     /* 3. Lệnh sai thì từ chối, đúng thì chạy. */
     int rc;
     if (error != RESULT_OK) {
-        audit_log(c->user_id, "INVALID_REQUEST", 0, error, NULL);
-        rc = command_respond(c, error, NULL);
+        audit_log(c->user_id, "INVALID_REQUEST", 0, error, NULL); /* Ghi nhật ký request lỗi. */
+        rc = command_respond(c, error, NULL);                     /* Xếp RESPONSE báo lỗi về client. */
     } else {
-        rc = execute(c, cmd, args);
+        rc = execute(c, cmd, args); /* Chạy handler tương ứng, ghi audit và xếp RESPONSE. */
     }
     cJSON_Delete(json);
     return rc;

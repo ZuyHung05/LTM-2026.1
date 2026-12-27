@@ -46,7 +46,7 @@ static Result logical_path(const Resource *item, int64_t user_id, char out[PATH_
         if (current.owner_id != user_id && current.visibility != PRIVATE) {
             return RESULT_OK;
         }
-        Result r = resource_get(current.parent_id, &current);
+        Result r = resource_get(current.parent_id, &current); /* Đọc metadata thư mục cha để leo tiếp lên trên. */
         if (r != RESULT_OK) {
             return r;
         }
@@ -65,7 +65,7 @@ static Result logical_path(const Resource *item, int64_t user_id, char out[PATH_
  */
 static Result add_result(int64_t user_id, int64_t id, const char *owner, cJSON *items) {
     Resource item;
-    Result r = resource_get(id, &item);
+    Result r = resource_get(id, &item); /* Lấy metadata đầy đủ của ứng viên từ SQLite. */
     if (r != RESULT_OK) {
         return r;
     }
@@ -75,7 +75,7 @@ static Result add_result(int64_t user_id, int64_t id, const char *owner, cJSON *
     if (item.kind == RESOURCE_DIR) {
         action = ACTION_LIST;
     }
-    r = acl_can(user_id, id, action);
+    r = acl_can(user_id, id, action); /* Kiểm tra user có quyền đọc/liệt kê mục này không. */
     if (r == FORBIDDEN) {
         return RESULT_OK;
     }
@@ -85,12 +85,12 @@ static Result add_result(int64_t user_id, int64_t id, const char *owner, cJSON *
 
     /* 2. Lấy đường dẫn và quyền của người đang xem. */
     char path[PATH_SIZE];
-    r = logical_path(&item, user_id, path);
+    r = logical_path(&item, user_id, path); /* Dựng đường dẫn logic "/cha/ten" (dừng ở điểm chia sẻ). */
     if (r != RESULT_OK) {
         return r;
     }
     int permissions = 0;
-    r = resource_permissions(user_id, &item, &permissions);
+    r = resource_permissions(user_id, &item, &permissions); /* Tính bitmask r/w/x hiệu lực cho UI hiển thị nút. */
     if (r != RESULT_OK) {
         return r;
     }
@@ -99,7 +99,7 @@ static Result add_result(int64_t user_id, int64_t id, const char *owner, cJSON *
     if (item.owner_id != user_id && item.visibility != PRIVATE) {
         item.parent_id = 0;
     }
-    cJSON *obj = resource_json(&item, permissions);
+    cJSON *obj = resource_json(&item, permissions); /* Chuyển struct Resource sang JSON (không lộ storage_key). */
     cJSON_AddStringToObject(obj, "owner", owner);
     cJSON_AddStringToObject(obj, "logical_path", path);
     cJSON_AddItemToArray(items, obj);
@@ -125,12 +125,12 @@ static Result read_page(Client *c, const cJSON *args, sqlite3_stmt *stmt, cJSON 
     /* 1. Xin dư một dòng (limit + 1) để biết còn trang sau hay không. */
     int limit = 0;
     int64_t after_id = 0;
-    if (!page_args(args, 50, &limit, &after_id)) {
+    if (!page_args(args, 50, &limit, &after_id)) { /* Đọc limit (tối đa 50) và con trỏ after_id từ JSON. */
         sqlite3_finalize(stmt);
         return BAD_REQUEST;
     }
-    sqlite3_bind_int64(stmt, 2, after_id);
-    sqlite3_bind_int(stmt, 3, limit + 1);
+    sqlite3_bind_int64(stmt, 2, after_id); /* Gán con trỏ trang trước vào `?2` (r.id > ?2). */
+    sqlite3_bind_int(stmt, 3, limit + 1);  /* Gán số dòng cần lấy + 1 vào `?3` (LIMIT ?3) để biết còn trang sau. */
 
     /* 2. Xét từng ứng viên. count đếm cả mục bị bỏ qua, nên một trang có thể ít hơn limit mục. */
     *data = cJSON_CreateObject();
@@ -138,14 +138,14 @@ static Result read_page(Client *c, const cJSON *args, sqlite3_stmt *stmt, cJSON 
     Result r = RESULT_OK;
     int64_t last_id = 0;
     int count = 0;
-    int step = sqlite3_step(stmt);
+    int step = sqlite3_step(stmt); /* Lấy dòng ứng viên đầu tiên. */
     while (r == RESULT_OK && step == SQLITE_ROW && count < limit) {
-        last_id = sqlite3_column_int64(stmt, 0);
-        r = add_result(c->user_id, last_id, (const char *)sqlite3_column_text(stmt, 1), items);
+        last_id = sqlite3_column_int64(stmt, 0); /* Đọc cột 0 (resource id). */
+        r = add_result(c->user_id, last_id, (const char *)sqlite3_column_text(stmt, 1), items); /* Cột 1 là username chủ; lọc ACL và thêm vào items. */
         count++;
-        step = sqlite3_step(stmt);
+        step = sqlite3_step(stmt); /* Đọc dòng ứng viên tiếp theo. */
     }
-    sqlite3_finalize(stmt);
+    sqlite3_finalize(stmt); /* Hủy statement sau khi đọc xong trang. */
     if (r != RESULT_OK) {
         return r;
     }
@@ -156,7 +156,7 @@ static Result read_page(Client *c, const cJSON *args, sqlite3_stmt *stmt, cJSON 
     } else if (step != SQLITE_ROW) {
         return IO_ERROR;
     }
-    add_next_cursor(*data, last_id);
+    add_next_cursor(*data, last_id); /* Ghi trường next_after_id (hoặc null nếu đã hết trang). */
     return RESULT_OK;
 }
 
@@ -172,7 +172,7 @@ Result handle_search(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) {
         return UNAUTHENTICATED;
     }
-    const char *query = json_text(args, "query");
+    const char *query = json_text(args, "query"); /* Đọc từ khóa tìm kiếm dạng chuỗi từ JSON args. */
     if (query == NULL || strlen(query) < 1 || strlen(query) > 255) {
         return BAD_REQUEST;
     }
@@ -192,14 +192,14 @@ Result handle_search(Client *c, const cJSON *args, cJSON **data) {
     pattern[pos] = '\0';
 
     /* 2. Tìm trong mọi tài nguyên; read_page() sẽ bỏ những mục người dùng không có quyền xem. */
-    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r "
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r " /* Biên dịch SQL tìm theo tên. */
                                     "JOIN users u ON u.id = r.owner_id "
                                     "WHERE r.parent_id IS NOT NULL AND r.name LIKE ?1 ESCAPE '\\' "
                                     "AND r.id > ?2 ORDER BY r.id LIMIT ?3");
     if (stmt != NULL) {
-        sqlite3_bind_text(stmt, 1, pattern, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 1, pattern, -1, SQLITE_TRANSIENT); /* Gán mẫu LIKE "%tukhoa%" vào `?1`. */
     }
-    return read_page(c, args, stmt, data);
+    return read_page(c, args, stmt, data); /* Lọc ACL, dựng đường dẫn và đóng gói 1 trang kết quả. */
 }
 
 /**
@@ -215,15 +215,15 @@ Result handle_list_shared(Client *c, const cJSON *args, cJSON **data) {
         return UNAUTHENTICATED;
     }
     /* Mục được chia sẻ cho mình là mục có một dòng trong bảng acl với user_id của mình. */
-    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r "
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r " /* Biên dịch SQL lấy mục SHARED với user. */
                                     "JOIN users u ON u.id = r.owner_id "
                                     "JOIN acl a ON a.resource_id = r.id AND a.user_id = ?1 "
                                     "WHERE r.parent_id IS NOT NULL AND r.visibility = 'SHARED' "
                                     "AND r.owner_id <> ?1 AND r.id > ?2 ORDER BY r.id LIMIT ?3");
     if (stmt != NULL) {
-        sqlite3_bind_int64(stmt, 1, c->user_id);
+        sqlite3_bind_int64(stmt, 1, c->user_id); /* Gán ID user đang đăng nhập vào `?1` để lọc mục được chia sẻ cho mình. */
     }
-    return read_page(c, args, stmt, data);
+    return read_page(c, args, stmt, data); /* Lọc ACL, dựng đường dẫn và đóng gói 1 trang kết quả. */
 }
 
 /**
@@ -239,9 +239,9 @@ Result handle_list_public(Client *c, const cJSON *args, cJSON **data) {
         return UNAUTHENTICATED;
     }
     /* Câu này không cần ?1, vẫn giữ ?2 và ?3 để read_page() bind giống hai lệnh kia. */
-    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r "
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r " /* Biên dịch SQL lấy mục PUBLIC. */
                                     "JOIN users u ON u.id = r.owner_id "
                                     "WHERE r.parent_id IS NOT NULL AND r.visibility = 'PUBLIC' "
                                     "AND r.id > ?2 ORDER BY r.id LIMIT ?3");
-    return read_page(c, args, stmt, data);
+    return read_page(c, args, stmt, data); /* Lọc ACL, dựng đường dẫn và đóng gói 1 trang kết quả. */
 }
