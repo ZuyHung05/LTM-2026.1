@@ -77,7 +77,7 @@ function on(id, event, handler) {
 /* Tạo một thẻ HTML. Dùng textContent để tên file không bị hiểu là HTML. */
 function element(tag, text = '', className = '') {
   const e = document.createElement(tag);
-  e.textContent = text;
+  e.textContent = text; // Chống XSS: ký tự <script> trong tên file chỉ hiện như chữ thường.
   e.className = className;
   return e;
 }
@@ -277,7 +277,7 @@ function requestPage(target, cursor, limit) {
 /* Đường dẫn quá dài có thể làm JSON của một trang vượt giới hạn frame CONTROL_MAX (16 KiB);
  * khi server báo TOO_LARGE thì tự động chia đôi limit và xin lại trang nhỏ hơn. */
 async function listPage(target, cursor) {
-  for (let limit = 20; ; limit = Math.floor(limit / 2)) {
+  for (let limit = 20; ; limit = Math.floor(limit / 2)) { // Giảm nửa số mục nếu JSON vượt 16 KiB.
     try {
       return await requestPage(target, cursor, limit);
     } catch (error) {
@@ -528,21 +528,27 @@ async function openShare(item) {
   $('share').showModal();
 }
 
+/* Đồng bộ ẩn/hiện và trạng thái 3 ô tích r/w/x của chế độ Public theo visibility hiện tại. */
 function syncPublicPermsUI(visibility, perms) {
   const isPublic = visibility === 'PUBLIC';
   $('public-perms').hidden = !isPublic;
   if (!isPublic) return;
+  /* Bước 1: Dùng quyền đã lưu (perms); nếu mới bật Public thì mặc định r+x cho thư mục, r cho file. */
   const effective = perms || (shareItem && shareItem.kind === 'DIR' ? (PERM_R | PERM_X) : PERM_R);
+  /* Bước 2: Bật/tắt 3 ô tích tương ứng với từng bit PERM_R, PERM_W, PERM_X. */
   $('pub-perm-r').checked = Boolean(effective & PERM_R);
   $('pub-perm-w').checked = Boolean(effective & PERM_W);
   $('pub-perm-x').checked = Boolean(effective & PERM_X);
 }
 
+/* Gọi GET_ACL lấy chế độ hiển thị, quyền Public và danh sách người được chia sẻ riêng. */
 async function loadAcl() {
+  /* Bước 1: Gửi GET_ACL và cập nhật radio visibility + 3 ô tích quyền Public. */
   const acl = await send('GET_ACL', {id: shareItem.id});
   sharePublicPerms = acl.public_permissions || 0;
   $('visibility-form').elements.visibility.value = acl.visibility;
   syncPublicPermsUI(acl.visibility, sharePublicPerms);
+  /* Bước 2: Dựng danh sách người được cấp quyền riêng kèm nút Thu hồi (REVOKE). */
   $('acl').replaceChildren(...acl.entries.map(entry => {
     const line = document.createElement('li');
     line.append(element('span', entry.username), element('span', permissionText(entry.permissions), 'perm'),
@@ -630,19 +636,19 @@ on('clear-transfers', 'click', () => {
 
 /* Chạy action song song tối đa PARALLEL_FILES (2 worker khớp 2 kết nối TCP data của phiên Web). */
 async function runParallel(list, action) {
-  const waiting = [...list];
+  const waiting = [...list]; // Sao chép mảng làm hàng đợi chung cho 2 worker rút việc dần.
   const failures = [];
   async function worker() {
     while (waiting.length > 0) {
-      const item = waiting.shift();
+      const item = waiting.shift(); // Lấy 1 file tiếp theo trong hàng đợi để truyền.
       try {
         await action(item);
       } catch (error) {
-        failures.push({item, reason: error.message});
+        failures.push({item, reason: error.message}); // Gom file lỗi lại để lát hỏi tải bù.
       }
     }
   }
-  await Promise.all(Array.from({length: PARALLEL_FILES}, worker));
+  await Promise.all(Array.from({length: PARALLEL_FILES}, worker)); // Chạy đồng thời 2 worker.
   return failures;
 }
 
@@ -781,18 +787,18 @@ async function saveFile(id, name, size, fileHandle) {
   try {
     const reply = await fetch(`/api/download/${id}`);
     if (!reply.ok) throw new Error(ERRORS[(await reply.json()).code] || 'Không tải được');
-    writer = await fileHandle.createWritable();
+    writer = await fileHandle.createWritable(); // Mở luồng ghi thẳng xuống file trên ổ cứng máy.
     let done = 0;
-    for await (const chunk of reply.body) {
+    for await (const chunk of reply.body) {     // Đọc streaming từng khúc, không dồn vào RAM.
       await writer.write(chunk);
       done += chunk.length;
       transfer.update(done);
     }
-    if (done !== size) throw new Error('Thiếu dữ liệu');
-    await writer.close();
+    if (done !== size) throw new Error('Thiếu dữ liệu'); // Lệch SHA-256 ở Flask sẽ cắt thiếu byte tại đây.
+    await writer.close();                                // Chốt lưu file hoàn chỉnh xuống đĩa.
     transfer.finish('Xong');
   } catch (error) {
-    if (writer) await writer.abort(); // Bỏ file tải dở.
+    if (writer) await writer.abort(); // Hủy và xóa sạch file tải dở nếu đứt mạng hoặc sai hash.
     transfer.fail(error);
     throw error;
   }

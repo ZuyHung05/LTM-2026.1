@@ -40,9 +40,9 @@ class Session:
     """Một phiên Web giữ 3 kết nối TCP đã LOGIN: 1 cho lệnh điều khiển, 2 cho truyền file."""
 
     def __init__(self, username, password):
-        self.last_used = time.monotonic()
-        self.lock = threading.Lock()
-        self.data = queue.Queue()
+        self.last_used = time.monotonic()  # Đồng hồ đơn điệu tính thời gian nhàn rỗi 30 phút.
+        self.lock = threading.Lock()       # Khóa tuần tự hóa các lệnh JSON trên socket control.
+        self.data = queue.Queue()          # Hàng đợi thread-safe chứa 2 socket data truyền file.
         self.connections = []
         try:
             # Mở sẵn 1 kết nối control + 2 kết nối data và đăng nhập cùng tài khoản ngay từ đầu,
@@ -52,15 +52,15 @@ class Session:
                 self.connections.append(client)
                 self.profile = client.request('LOGIN', username=username, password=password)
         except Exception:
-            self.close()
+            self.close()  # Lỗi giữa chừng (vd đầy 30 slot) -> đóng ngay các socket vừa mở dở.
             raise
-        self.control = self.connections[0]
+        self.control = self.connections[0]  # Socket đầu tiên chuyên chạy lệnh điều khiển JSON.
         for client in self.connections[1:]:
-            self.data.put(client)
+            self.data.put(client)           # 2 socket còn lại đưa vào pool truyền file song song.
 
     def is_busy(self):
         """Trả True nếu phiên đang thực hiện lệnh control hoặc đang truyền ít nhất 1 file."""
-        return self.lock.locked() or self.data.qsize() < DATA_CONNECTIONS
+        return self.lock.locked() or self.data.qsize() < DATA_CONNECTIONS  # < 2 là đang có luồng mượn.
 
     def command(self, cmd, args):
         """Gửi một lệnh JSON trên kết nối control; dùng Lock vì mỗi socket chỉ chạy 1 request/lần."""
@@ -143,13 +143,17 @@ def register():
 
 @app.post('/api/login')
 def login():
+    # Bước 1: Đọc và kiểm tra username/password là chuỗi hợp lệ.
     body = json_body()
     username = body.get('username')
     password = body.get('password')
     if not isinstance(username, str) or not isinstance(password, str):
         raise ServerError('BAD_REQUEST')
+    # Bước 2: Đóng phiên cũ của trình duyệt này và các phiên nhàn rỗi quá 30 phút để trả slot.
     close_unused_sessions()
+    # Bước 3: Mở Session gồm 3 socket TCP (1 control + 2 data) đã LOGIN sẵn.
     session = Session(username, password)
+    # Bước 4: Sinh mã phiên sid ngẫu nhiên 32 byte, lưu vào bảng sessions và gắn cookie bảo mật.
     sid = secrets.token_urlsafe(32)
     sessions[sid] = session
     reply = jsonify(ok=True, data=session.profile)
@@ -181,7 +185,7 @@ def send_manifest():
     body = json_body()
     parent_id = body.get('parent_id')
     entries = body.get('entries')
-    if type(parent_id) is not int or not isinstance(entries, list):
+    if type(parent_id) is not int or not isinstance(entries, list):  # type is int để loại kiểu bool.
         raise ServerError('BAD_REQUEST')
     for entry in entries:
         if (not isinstance(entry, dict) or not isinstance(entry.get('path'), str)
@@ -203,6 +207,7 @@ def get_manifest(folder_id):
 @app.put('/api/upload')
 def upload():
     """Stream thẳng thân HTTP sang kết nối TCP data theo từng khúc 64 KiB, không nạp vào RAM."""
+    # Bước 1: Đọc và kiểm tra query params (name, parent_id) cùng Content-Length.
     name = request.args.get('name')
     try:
         parent_id = int(request.args['parent_id'])
@@ -212,13 +217,16 @@ def upload():
     if not name or size < 0:
         raise ServerError('BAD_REQUEST')
 
+    # Bước 2: Lấy phiên hiện tại và mượn 1 trong 2 kết nối TCP data từ hàng đợi Queue.
     session = current_session()
-    client = session.data.get()  # Mượn 1 trong 2 kết nối data; đầy thì chờ tới khi có luồng xong.
+    client = session.data.get()  # Đầy thì chờ tới khi có luồng truyền khác xong.
     try:
+        # Bước 3: Bơm thẳng luồng request.stream sang TCP TLP và nhận lại ID file mới.
         file_id = client.upload(parent_id, name, size, request.stream)
         return jsonify(ok=True, data={'id': file_id})
     finally:
-        session.data.put(client)  # Luôn trả kết nối về hàng đợi kể cả khi bị ngắt giữa chừng.
+        # Bước 4: Luôn trả kết nối data về pool kể cả khi upload lỗi hoặc bị hủy ngang.
+        session.data.put(client)
 
 
 def stream_file(session, client):
@@ -231,10 +239,10 @@ def stream_file(session, client):
 
 @app.get('/api/download/<int:file_id>')
 def download(file_id):
-    # Flask tự ánh xạ HEAD vào route GET nhưng không chạy thân generator stream_file(),
-    # nếu không chặn sẽ làm kẹt kết nối client đã lấy ra khỏi hàng đợi session.data.
+    # Bước 1: Chặn HEAD (trả 405) vì Werkzeug không duyệt generator, tránh làm rò rỉ socket pool.
     if request.method == 'HEAD':
         return Response(status=405)
+    # Bước 2: Lấy phiên hiện tại, mượn 1 socket data và gọi DOWNLOAD_BEGIN lấy metadata file.
     session = current_session()
     client = session.data.get()
     try:
@@ -243,8 +251,10 @@ def download(file_id):
         session.data.put(client)
         raise
 
+    # Bước 3: Trả HTTP Response streaming từng khúc 64 KiB kèm Content-Length và tên file UTF-8.
     reply = Response(stream_file(session, client), mimetype='application/octet-stream')
     reply.headers['Content-Length'] = info['size']
+    # filename*=UTF-8'' theo chuẩn RFC 5987 giúp tên file tiếng Việt có dấu không bị lỗi hiển thị.
     reply.headers['Content-Disposition'] = "attachment; filename*=UTF-8''" + quote(info['name'])
     return reply
 
