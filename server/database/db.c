@@ -60,6 +60,30 @@ static int has_users_table(void) {
 }
 
 /**
+ * @brief Bổ sung cột `public_permissions` cho DB cũ (nếu chưa có) để tương thích ngược.
+ *
+ * @return 0 nếu cột đã có hoặc thêm thành công; -1 nếu SQLite lỗi.
+ */
+static int ensure_public_permissions_column(void) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(conn, "SELECT public_permissions FROM resources LIMIT 0", -1, &stmt,
+                           NULL) == SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return 0;
+    }
+    const char *migrate =
+        "ALTER TABLE resources ADD COLUMN public_permissions INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(public_permissions BETWEEN 0 AND 7);"
+        "UPDATE resources SET public_permissions = CASE WHEN kind = 'DIR' THEN 5 ELSE 4 END "
+        "WHERE visibility = 'PUBLIC' AND public_permissions = 0;";
+    if (sqlite3_exec(conn, migrate, NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "DB migration error: %s\n", sqlite3_errmsg(conn));
+        return -1;
+    }
+    return 0;
+}
+
+/**
  * @brief Mở kết nối SQLite dùng chung, bật `PRAGMA foreign_keys = ON` và nạp schema nếu DB mới.
  *
  * @param[in] path         Đường dẫn file DB SQLite (hoặc `":memory:"`).
@@ -79,10 +103,14 @@ int db_open(const char *path, const char *schema_path) {
         return -1;
     }
 
-    /* Nếu bảng users đã có (server restart trên DB cũ) -> dùng luôn. */
+    /* Nếu bảng users đã có (server restart trên DB cũ) -> tự nâng cấp cột nếu thiếu rồi dùng luôn. */
     int has_users = has_users_table(); /* Kiểm tra bảng users đã tồn tại trong sqlite_master chưa. */
     if (has_users < 0) { db_close(); return -1; }
     if (has_users == 1) {
+        if (ensure_public_permissions_column() != 0) {
+            db_close();
+            return -1;
+        }
         return 0;
     }
 

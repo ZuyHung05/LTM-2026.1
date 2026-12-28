@@ -214,11 +214,11 @@ Result handle_list_shared(Client *c, const cJSON *args, cJSON **data) {
     if (!c->authenticated) {
         return UNAUTHENTICATED;
     }
-    /* Mục được chia sẻ cho mình là mục có một dòng trong bảng acl với user_id của mình. */
-    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r " /* Biên dịch SQL lấy mục SHARED với user. */
+    /* Mục được chia sẻ cho mình là mục không PRIVATE và có dòng quyền riêng trong bảng acl. */
+    sqlite3_stmt *stmt = db_prepare("SELECT r.id, u.username FROM resources r " /* Biên dịch SQL lấy mục có quyền ACL với user. */
                                     "JOIN users u ON u.id = r.owner_id "
                                     "JOIN acl a ON a.resource_id = r.id AND a.user_id = ?1 "
-                                    "WHERE r.parent_id IS NOT NULL AND r.visibility = 'SHARED' "
+                                    "WHERE r.parent_id IS NOT NULL AND r.visibility <> 'PRIVATE' "
                                     "AND r.owner_id <> ?1 AND r.id > ?2 ORDER BY r.id LIMIT ?3");
     if (stmt != NULL) {
         sqlite3_bind_int64(stmt, 1, c->user_id); /* Gán ID user đang đăng nhập vào `?1` để lọc mục được chia sẻ cho mình. */

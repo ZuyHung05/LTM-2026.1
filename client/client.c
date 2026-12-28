@@ -138,13 +138,19 @@ static int build_args(const char *cmd, char *rest, cJSON *args) {
         cJSON_AddNumberToObject(args, "dest_parent_id", atoll(b));
         return 1;
     }
-    if (strcmp(cmd, "SET_VISIBILITY") == 0 || strcmp(cmd, "REVOKE") == 0) {
-        if (strcmp(cmd, "REVOKE") == 0) {
-            cJSON_AddStringToObject(args, "username", rest);
-        } else {
-            cJSON_AddStringToObject(args, "visibility", rest);
-        }
+    if (strcmp(cmd, "REVOKE") == 0) {
+        cJSON_AddStringToObject(args, "username", rest);
         return rest[0] != '\0';
+    }
+    if (strcmp(cmd, "SET_VISIBILITY") == 0) { /* SET_VISIBILITY <id> <visibility> [1..7] */
+        if (!take_token(&rest, b, sizeof(b))) {
+            return 0;
+        }
+        cJSON_AddStringToObject(args, "visibility", b);
+        if (rest[0] != '\0') {
+            cJSON_AddNumberToObject(args, "permissions", atoi(rest));
+        }
+        return 1;
     }
     if (strcmp(cmd, "GRANT") == 0) { /* GRANT <id> <username> <1..7> */
         if (!take_token(&rest, b, sizeof(b))) return 0;

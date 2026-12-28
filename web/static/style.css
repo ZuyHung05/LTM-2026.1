@@ -116,6 +116,8 @@ dialog form, #share[open] { display: grid; gap: 14px; }
 .choice b { display: inline-block; width: 68px; }
 #visibility-form button, #grant-form button { justify-self: start; }
 #visibility-form button { margin-top: 8px; }
+#public-perms { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 4px 0 6px 28px; }
+#public-perms[hidden] { display: none; }
 #acl li { display: flex; align-items: center; gap: 12px; min-height: 44px; border-bottom: 1px solid var(--line); }
 #acl span:first-child { flex: 1; overflow-wrap: anywhere; }
 #grant-form { display: flex; flex-wrap: wrap; gap: 12px 16px; }

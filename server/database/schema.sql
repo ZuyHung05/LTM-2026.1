@@ -16,6 +16,7 @@ CREATE TABLE resources (
   kind TEXT NOT NULL CHECK(kind IN ('FILE','DIR')),
   visibility TEXT NOT NULL DEFAULT 'PRIVATE'
     CHECK(visibility IN ('PRIVATE','SHARED','PUBLIC')),
+  public_permissions INTEGER NOT NULL DEFAULT 0 CHECK(public_permissions BETWEEN 0 AND 7),
   size INTEGER NOT NULL DEFAULT 0 CHECK(size >= 0),
   storage_key TEXT UNIQUE,
   sha256 TEXT,

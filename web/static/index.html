@@ -146,11 +146,16 @@
     <h3>Ai xem được?</h3>
     <form id="visibility-form">
       <label class="choice"><input type="radio" name="visibility" value="PRIVATE">
-        <span><b>Private</b> Chỉ mình tôi</span></label>
+        <span><b>Private</b> Chỉ mình tôi (xóa toàn bộ quyền riêng)</span></label>
       <label class="choice"><input type="radio" name="visibility" value="SHARED">
-        <span><b>Shared</b> Những người được cấp quyền</span></label>
+        <span><b>Shared</b> Chỉ những người được cấp quyền riêng</span></label>
       <label class="choice"><input type="radio" name="visibility" value="PUBLIC">
-        <span><b>Public</b> Mọi người đều đọc được</span></label>
+        <span><b>Public</b> Mọi người đều truy cập được (giữ nguyên quyền riêng bên dưới)</span></label>
+      <div id="public-perms" hidden>
+        <label class="check"><input type="checkbox" id="pub-perm-r" checked>Đọc (r)</label>
+        <label class="check"><input type="checkbox" id="pub-perm-w">Ghi (w)</label>
+        <label class="check"><input type="checkbox" id="pub-perm-x" checked>Mở thư mục (x)</label>
+      </div>
       <button>Lưu chế độ</button>
     </form>
 
