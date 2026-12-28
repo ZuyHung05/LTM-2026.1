@@ -802,6 +802,7 @@ on('upload-folder', 'click', async () => {
     }
     throw error;
   }
+  const rootFolderId = folder_ids[0]; // ID thư mục gốc vừa tạo ở Pha 1 để xóa sạch nếu hủy.
   entries.forEach((entry, i) => { entry.folderId = folder_ids[i]; });
   const files = entries.filter(entry => entry.kind === 'FILE');
   const failures = await runBatchWithRetry(
@@ -809,6 +810,21 @@ on('upload-folder', 'click', async () => {
     async entry => uploadFile(entry.folderId, await entry.handle.getFile()),
     entry => entry.path,
   );
+  if (batchCancelRequested) {
+    /* Đợi ngắn nếu server C đang nhả đặt chỗ tên của các XHR vừa abort (tránh BUSY), rồi DELETE cả cây. */
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        await send('DELETE', {id: rootFolderId});
+        break;
+      } catch (error) {
+        if (error.code !== 'BUSY' || attempt === 5) break;
+        await new Promise(resolve => setTimeout(resolve, 150));
+      }
+    }
+    showMessage(`Đã hủy tải lên thư mục "${folder.name}" và dọn sạch dữ liệu dở dang`);
+    await refresh();
+    return;
+  }
   if (failures.length > 0) {
     const details = failures.map(f => `${f.item.path}: ${f.reason}`).join('; ');
     showMessage(`Thư mục "${folder.name}" chưa đủ (${failures.length}/${files.length} file lỗi): ${details}`, true);
