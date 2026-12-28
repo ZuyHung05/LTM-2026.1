@@ -605,29 +605,63 @@ on('share', 'close', () => { if (me) return refresh(); });
 
 /* ---------- Tiến độ ---------- */
 
+const activeCancels = new Set(); // Danh sách hàm hủy của các lượt truyền đang chạy.
+let batchCancelRequested = false;
+
+function updateCancelAllButton() {
+  $('cancel-all-transfers').hidden = activeCancels.size === 0;
+}
+
 /* Thêm một dòng tiến độ; trả các hàm cập nhật. direction: 'upload' | 'download'. */
-function addTransfer(direction, name, total) {
+function addTransfer(direction, name, total, onCancel) {
   const line = document.createElement('li');
   const bar = document.createElement('progress');
   const status = element('small', 'Đang chờ');
   bar.max = total || 1;
   bar.value = 0;
+  let doCancel = null;
+  if (onCancel) {
+    doCancel = () => {
+      status.textContent = 'Đang hủy...';
+      onCancel();
+    };
+    activeCancels.add(doCancel);
+    updateCancelAllButton();
+  }
+  const cleanup = () => {
+    if (doCancel) {
+      activeCancels.delete(doCancel);
+      updateCancelAllButton();
+    }
+  };
   line.append(icon(direction), element('b', name), bar, status);
   $('transfers').prepend(line);
   $('transfer-panel').hidden = false;
   return {
     update(done) { bar.value = done; status.textContent = `${formatSize(done)} / ${formatSize(total)}`; },
     finish() {
+      cleanup();
       bar.value = bar.max;
       status.textContent = `Xong, ${formatSize(total)}`;
       line.classList.add('done');
     },
+    cancel() {
+      cleanup();
+      status.textContent = 'Đã hủy';
+      line.classList.add('done', 'failed');
+    },
     fail(error) {
+      cleanup();
       status.textContent = 'Lỗi: ' + error.message;
       line.classList.add('done', 'failed');
     },
   };
 }
+
+on('cancel-all-transfers', 'click', () => {
+  batchCancelRequested = true;
+  for (const cancel of [...activeCancels]) cancel();
+});
 
 on('clear-transfers', 'click', () => {
   document.querySelectorAll('#transfers .done').forEach(line => line.remove());
@@ -639,7 +673,7 @@ async function runParallel(list, action) {
   const waiting = [...list]; // Sao chép mảng làm hàng đợi chung cho 2 worker rút việc dần.
   const failures = [];
   async function worker() {
-    while (waiting.length > 0) {
+    while (waiting.length > 0 && !batchCancelRequested) {
       const item = waiting.shift(); // Lấy 1 file tiếp theo trong hàng đợi để truyền.
       try {
         await action(item);
@@ -655,10 +689,11 @@ async function runParallel(list, action) {
 /* Truyền một danh sách file và cho phép tải bù riêng các file bị lỗi nếu rớt giữa chừng,
  * tránh phải tải lại từ đầu cả thư mục (vốn sẽ bị CONFLICT do cây thư mục đã được tạo). */
 async function runBatchWithRetry(list, action, labelOf) {
+  batchCancelRequested = false;
   let pending = list;
   while (pending.length > 0) {
     const failures = await runParallel(pending, action);
-    if (failures.length === 0) return [];
+    if (failures.length === 0 || batchCancelRequested) return failures;
     const details = failures.map(f => `${labelOf(f.item)}: ${f.reason}`).join('; ');
     const retry = await askConfirm(
       `Có ${failures.length} file bị lỗi`,
@@ -676,12 +711,18 @@ async function runBatchWithRetry(list, action, labelOf) {
 
 /* Dùng XMLHttpRequest thay vì fetch() để đọc được sự kiện tiến độ chiều gửi (xhr.upload.onprogress). */
 function uploadFile(parentId, file) {
-  const transfer = addTransfer('upload', file.name, file.size);
+  const xhr = new XMLHttpRequest();
+  const transfer = addTransfer('upload', file.name, file.size, () => xhr.abort());
   return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
     const fail = error => { transfer.fail(error); reject(error); };
     xhr.open('PUT', `/api/upload?parent_id=${parentId}&name=${encodeURIComponent(file.name)}`);
     xhr.upload.onprogress = e => transfer.update(e.loaded);
+    xhr.onabort = () => {
+      transfer.cancel();
+      const error = new Error('Đã hủy');
+      error.name = 'AbortError';
+      reject(error);
+    };
     xhr.onerror = () => fail(new Error('Mất kết nối'));
     xhr.onload = () => {
       const reply = JSON.parse(xhr.responseText);
@@ -782,10 +823,11 @@ on('upload-folder', 'click', async () => {
 /* Đọc ReadableStream từ fetch() và ghi thẳng từng khúc xuống ổ cứng qua File System Access API
  * nên tải file 30 GB không tốn RAM trình duyệt; nếu đứt luồng hoặc sai SHA-256 thì abort() xóa file dở. */
 async function saveFile(id, name, size, fileHandle) {
-  const transfer = addTransfer('download', name, size);
+  const controller = new AbortController(); // Dùng để hủy fetch/ReadableStream khi bấm nút Hủy.
+  const transfer = addTransfer('download', name, size, () => controller.abort());
   let writer = null;
   try {
-    const reply = await fetch(`/api/download/${id}`);
+    const reply = await fetch(`/api/download/${id}`, {signal: controller.signal});
     if (!reply.ok) throw new Error(ERRORS[(await reply.json()).code] || 'Không tải được');
     writer = await fileHandle.createWritable(); // Mở luồng ghi thẳng xuống file trên ổ cứng máy.
     let done = 0;
@@ -798,7 +840,13 @@ async function saveFile(id, name, size, fileHandle) {
     await writer.close();                                // Chốt lưu file hoàn chỉnh xuống đĩa.
     transfer.finish('Xong');
   } catch (error) {
-    if (writer) await writer.abort(); // Hủy và xóa sạch file tải dở nếu đứt mạng hoặc sai hash.
+    if (writer) await writer.abort(); // Hủy và xóa sạch file tải dở nếu đứt mạng, bấm Hủy hoặc sai hash.
+    if (error.name === 'AbortError') {
+      transfer.cancel();
+      const cancelled = new Error('Đã hủy');
+      cancelled.name = 'AbortError';
+      throw cancelled;
+    }
     transfer.fail(error);
     throw error;
   }
@@ -818,6 +866,18 @@ async function downloadFolder(item) {
   const target = await window.showDirectoryPicker({mode: 'readwrite'});
   const {entries} = await callApi('GET', `/api/manifest/${item.id}`);
 
+  /* Kiểm tra trước thư mục gốc đã tồn tại trong target chưa để rollback an toàn nếu người dùng Hủy. */
+  const rootName = entries.length > 0 ? entries[0].path.split('/')[0] : '';
+  let rootExisted = false;
+  if (rootName) {
+    try {
+      await target.getDirectoryHandle(rootName);
+      rootExisted = true;
+    } catch {
+      rootExisted = false;
+    }
+  }
+
   /* Tạo đủ cây thư mục trước (cha đứng trước con), rồi mới tải file. */
   const folders = {'': target};
   const files = [];
@@ -832,16 +892,38 @@ async function downloadFolder(item) {
     if (entry.kind === 'DIR') folders[entry.path] = await parent.getDirectoryHandle(name, {create: true});
     else files.push({...entry, name, parent});
   }
+  const savedFiles = []; // Lưu danh sách file đã ghi xong để dọn nếu cần rollback trên thư mục có sẵn.
   const failures = await runBatchWithRetry(
     files,
-    async file => saveFile(
-      file.id,
-      file.name,
-      file.size,
-      await file.parent.getFileHandle(file.name, {create: true}),
-    ),
+    async file => {
+      await saveFile(
+        file.id,
+        file.name,
+        file.size,
+        await file.parent.getFileHandle(file.name, {create: true}),
+      );
+      savedFiles.push(file);
+    },
     file => file.path,
   );
+
+  /* Nếu người dùng bấm Hủy: dọn sạch toàn bộ thư mục/file vừa tải xuống (atomic rollback như upload). */
+  if (batchCancelRequested) {
+    try {
+      if (rootName && !rootExisted) {
+        await target.removeEntry(rootName, {recursive: true}); // Xóa sạch cả thư mục mới tạo.
+      } else {
+        for (const file of savedFiles) {
+          await file.parent.removeEntry(file.name).catch(() => {});
+        }
+      }
+    } catch {
+      // Bỏ qua nếu hệ điều hành chưa kịp nhả tay cầm file.
+    }
+    showMessage(`Đã hủy tải thư mục "${item.name}" và dọn sạch dữ liệu tải dở`);
+    return;
+  }
+
   if (failures.length > 0) {
     const details = failures.map(f => `${f.item.path}: ${f.reason}`).join('; ');
     showMessage(`Tải về "${item.name}" chưa đủ (${failures.length}/${files.length} file lỗi): ${details}`, true);
