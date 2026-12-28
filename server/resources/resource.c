@@ -49,8 +49,9 @@ int resource_valid_name(const char *name) {
  * @return RESULT_OK; NOT_FOUND nếu không có; IO_ERROR nếu SQLite lỗi.
  */
 Result resource_get(int64_t id, Resource *out) {
-    sqlite3_stmt *stmt = db_prepare("SELECT owner_id, parent_id, name, kind, visibility, size, "
-                                    "storage_key, sha256 FROM resources WHERE id = ?");
+    sqlite3_stmt *stmt = db_prepare("SELECT owner_id, parent_id, name, kind, visibility, "
+                                    "public_permissions, size, storage_key, sha256 "
+                                    "FROM resources WHERE id = ?");
     if (stmt == NULL) {
         return IO_ERROR;
     }
@@ -89,15 +90,16 @@ Result resource_get(int64_t id, Resource *out) {
         out->visibility = PUBLIC;
     }
 
-    out->size = (uint64_t)sqlite3_column_int64(stmt, 5); /* Đọc cột 5 (size byte). */
+    out->public_permissions = sqlite3_column_int(stmt, 5); /* Đọc cột 5 (public_permissions). */
+    out->size = (uint64_t)sqlite3_column_int64(stmt, 6);   /* Đọc cột 6 (size byte). */
     /* Thư mục không có hai cột này (NULL), khi đó để chuỗi rỗng. */
-    if (sqlite3_column_type(stmt, 6) !=
-        SQLITE_NULL) { /* Kiểm cột 6 (storage_key) khác NULL rồi mới đọc. */
-        snprintf(out->storage_key, sizeof(out->storage_key), "%s", sqlite3_column_text(stmt, 6));
-    }
     if (sqlite3_column_type(stmt, 7) !=
-        SQLITE_NULL) { /* Kiểm cột 7 (sha256) khác NULL rồi mới đọc. */
-        snprintf(out->sha256, sizeof(out->sha256), "%s", sqlite3_column_text(stmt, 7));
+        SQLITE_NULL) { /* Kiểm cột 7 (storage_key) khác NULL rồi mới đọc. */
+        snprintf(out->storage_key, sizeof(out->storage_key), "%s", sqlite3_column_text(stmt, 7));
+    }
+    if (sqlite3_column_type(stmt, 8) !=
+        SQLITE_NULL) { /* Kiểm cột 8 (sha256) khác NULL rồi mới đọc. */
+        snprintf(out->sha256, sizeof(out->sha256), "%s", sqlite3_column_text(stmt, 8));
     }
     sqlite3_finalize(stmt); /* Hủy statement sau khi đã chép xong mọi cột. */
     return RESULT_OK;

@@ -16,7 +16,7 @@ let nextCursor = null;  // trang tiếp theo của danh sách
 let loadNumber = 0;     // số thứ tự lần tải danh sách, để bỏ kết quả về muộn
 let clipboard = null;   // {cmd: 'COPY' | 'MOVE', item}
 let shareItem = null;   // mục đang mở trong hộp thoại chia sẻ
-let shareVisibility = 'PRIVATE';
+let sharePublicPerms = 0;
 const ownerNames = {};  // id -> tên; LIST chỉ trả owner_id nên nhớ lại từ các danh sách khác
 
 const ERRORS = {
@@ -528,10 +528,21 @@ async function openShare(item) {
   $('share').showModal();
 }
 
+function syncPublicPermsUI(visibility, perms) {
+  const isPublic = visibility === 'PUBLIC';
+  $('public-perms').hidden = !isPublic;
+  if (!isPublic) return;
+  const effective = perms || (shareItem && shareItem.kind === 'DIR' ? (PERM_R | PERM_X) : PERM_R);
+  $('pub-perm-r').checked = Boolean(effective & PERM_R);
+  $('pub-perm-w').checked = Boolean(effective & PERM_W);
+  $('pub-perm-x').checked = Boolean(effective & PERM_X);
+}
+
 async function loadAcl() {
   const acl = await send('GET_ACL', {id: shareItem.id});
-  shareVisibility = acl.visibility;
+  sharePublicPerms = acl.public_permissions || 0;
   $('visibility-form').elements.visibility.value = acl.visibility;
+  syncPublicPermsUI(acl.visibility, sharePublicPerms);
   $('acl').replaceChildren(...acl.entries.map(entry => {
     const line = document.createElement('li');
     line.append(element('span', entry.username), element('span', permissionText(entry.permissions), 'perm'),
@@ -547,22 +558,34 @@ async function changeAcl(cmd, args) {
   showMessage('Đã cập nhật quyền');
 }
 
-on('visibility-form', 'submit', e => {
+on('visibility-form', 'change', e => {
+  if (e.target.name === 'visibility') {
+    syncPublicPermsUI(e.target.value, sharePublicPerms);
+  }
+});
+
+on('visibility-form', 'submit', async e => {
   e.preventDefault();
-  return changeAcl('SET_VISIBILITY', {visibility: $('visibility-form').elements.visibility.value});
+  const visibility = $('visibility-form').elements.visibility.value;
+  const args = {visibility};
+  if (visibility === 'PUBLIC') {
+    let permissions = 0;
+    if ($('pub-perm-r').checked) permissions += PERM_R;
+    if ($('pub-perm-w').checked) permissions += PERM_W;
+    if ($('pub-perm-x').checked) permissions += PERM_X;
+    if (permissions === 0) throw new Error('Cần chọn ít nhất một quyền cho Public');
+    args.permissions = permissions;
+  }
+  return changeAcl('SET_VISIBILITY', args);
 });
 
 on('grant-form', 'submit', async e => {
   e.preventDefault();
-  if (shareVisibility === 'PUBLIC' && !await askConfirm('Chuyển sang Shared?',
-      'Mục này đang là Public. Cấp quyền riêng sẽ chuyển nó sang Shared và người ngoài không còn đọc được nữa.',
-      'Tiếp tục')) {
-    return;
-  }
   let permissions = 0;
   if ($('perm-r').checked) permissions += PERM_R;
   if ($('perm-w').checked) permissions += PERM_W;
   if ($('perm-x').checked) permissions += PERM_X;
+  if (permissions === 0) throw new Error('Cần chọn ít nhất một quyền');
   try {
     await changeAcl('GRANT', {username: $('grant-user').value, permissions});
   } catch (error) {

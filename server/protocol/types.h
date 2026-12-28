@@ -36,6 +36,7 @@ typedef struct {
     char name[256], storage_key[65], sha256[65];
     ResourceKind kind;
     Visibility visibility;
+    int public_permissions;
     uint64_t size;
 } Resource;
 #endif

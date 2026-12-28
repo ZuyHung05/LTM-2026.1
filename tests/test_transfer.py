@@ -151,6 +151,42 @@ class TransferTest(unittest.TestCase):
         self.a.request('SET_VISIBILITY', id=file_id, visibility='PRIVATE')
         self.fails('FORBIDDEN', self.b.download_begin, file_id)
 
+        # Public và Share 1-1 tồn tại đồng thời + điều chỉnh quyền ghi cho Public.
+        c, _ = self.user('charlie')
+        self.fails('BAD_REQUEST', self.a.request, 'SET_VISIBILITY', id=folder,
+                   visibility='PUBLIC', permissions=0)
+        self.fails('BAD_REQUEST', self.a.request, 'SET_VISIBILITY', id=folder,
+                   visibility='PUBLIC', permissions=8)
+        self.fails('BAD_REQUEST', self.a.request, 'SET_VISIBILITY', id=folder,
+                   visibility='PRIVATE', permissions=5)
+
+        self.a.request('SET_VISIBILITY', id=folder, visibility='PUBLIC')
+        self.a.request('GRANT', id=folder, username='bobby', permissions=7)
+        acl = self.a.request('GET_ACL', id=folder)
+        self.assertEqual((acl['visibility'], acl['public_permissions'], acl['entries']),
+                         ('PUBLIC', 5, [{'username': 'bobby', 'permissions': 7}]))
+        # C chỉ có quyền Public r+x (không ghi được); B có hợp quyền r+x | r+w+x = r+w+x.
+        self.assertEqual([i['id'] for i in c.request('LIST_PUBLIC')['items']], [folder])
+        self.assertEqual([i['id'] for i in self.b.request('LIST_SHARED')['items']], [folder])
+        self.fails('FORBIDDEN', self.put, c, folder, 'c_fail', b'')
+        self.put(self.b, folder, 'b_ok', b'ok')
+
+        # Cấp quyền ghi cho Public (r+w+x = 7): C cũng upload được, vẫn giữ quyền riêng của B.
+        self.a.request('SET_VISIBILITY', id=folder, visibility='PUBLIC', permissions=7)
+        self.assertEqual(self.a.request('GET_ACL', id=folder)['public_permissions'], 7)
+        self.put(c, folder, 'c_ok', b'ok')
+
+        # Đổi PUBLIC -> SHARED: giữ nguyên danh sách Share (B vẫn ghi được, C bị chặn).
+        self.a.request('SET_VISIBILITY', id=folder, visibility='SHARED')
+        self.assertEqual(self.a.request('GET_ACL', id=folder)['public_permissions'], 0)
+        self.fails('FORBIDDEN', self.put, c, folder, 'c_blocked', b'')
+        self.put(self.b, folder, 'b_still_ok', b'ok')
+
+        # Đổi về PRIVATE: xóa sạch cả Public lẫn Share.
+        self.a.request('SET_VISIBILITY', id=folder, visibility='PRIVATE')
+        self.assertEqual(self.a.request('GET_ACL', id=folder)['entries'], [])
+        self.fails('FORBIDDEN', self.put, self.b, folder, 'b_blocked', b'')
+
     def test_folder_manifest(self):
         """Cây nhiều cấp, thư mục rỗng, nhiều trang; tải lên rồi tải manifest về phải khớp."""
         entries = [{'path': 'gốc', 'kind': 'DIR'}, {'path': 'gốc/rỗng', 'kind': 'DIR'}]
