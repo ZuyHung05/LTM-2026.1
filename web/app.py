@@ -33,6 +33,7 @@ RESERVED = {
 }
 
 app = Flask(__name__, static_folder='static', static_url_path='')
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0  # Không cache JS/CSS cũ khi cập nhật giao diện.
 sessions = {}  # mã phiên trong cookie sid -> đối tượng Session
 
 

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>File Server</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%23f2b705' d='M2 5h7l2 3h11v12H2z'/></svg>">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <!-- Kho biểu tượng: app.js và các thẻ <use> bên dưới lấy hình theo id. -->
@@ -102,7 +102,13 @@
     </main>
 
     <section id="transfer-panel" aria-label="Tiến độ truyền file" hidden>
-      <header><b>Tiến độ truyền file</b><button id="clear-transfers" class="link">Ẩn mục đã xong</button></header>
+      <header>
+        <b>Tiến độ truyền file</b>
+        <span class="transfer-actions">
+          <button id="cancel-all-transfers" class="link warn" hidden>Hủy</button>
+          <button id="clear-transfers" class="link">Ẩn mục đã xong</button>
+        </span>
+      </header>
       <ul id="transfers"></ul>
     </section>
   </div>
@@ -173,6 +179,6 @@
 
   <!-- popover để thông báo luôn nằm trên cả hộp thoại đang mở. -->
   <p id="message" role="status" popover="manual"></p>
-  <script src="app.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
