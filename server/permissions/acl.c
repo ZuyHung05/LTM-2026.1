@@ -25,19 +25,19 @@ static int action_perm(Action action) {
     switch (action) {
     case ACTION_READ:
     case ACTION_COPY:
-        return PERM_R;
+        return PERM_R; /* r = 4 (nhị phân 100): quyền đọc nội dung file. */
     case ACTION_TRAVERSE:
-        return PERM_X;
+        return PERM_X; /* x = 1 (nhị phân 001): quyền bước vào/đi qua thư mục (giống cd). */
     case ACTION_LIST:
-        return PERM_R | PERM_X;
+        return PERM_R | PERM_X; /* 4 | 1 = 5: liệt kê thư mục cần cả đọc tên lẫn đi vào. */
     case ACTION_CREATE:
-        return PERM_W | PERM_X;
+        return PERM_W | PERM_X; /* 2 | 1 = 3: tạo mới mục con cần ghi và đi vào thư mục cha. */
     case ACTION_WRITE:
     case ACTION_RENAME:
     case ACTION_DELETE:
     case ACTION_MOVE:
     case ACTION_SHARE:
-        return PERM_W;
+        return PERM_W; /* w = 2 (nhị phân 010); riêng 4 quyền cuối còn bị chặn chủ ở acl_can. */
     default:
         return 0;
     }
@@ -81,6 +81,7 @@ static int effective_public_perm(const Resource *item) {
  * @return RESULT_OK nếu đủ quyền; FORBIDDEN nếu thiếu; IO_ERROR nếu SQLite lỗi.
  */
 static Result check_one(int64_t user_id, const Resource *item, int need) {
+    /* Bước 1: Chủ sở hữu luôn có toàn quyền; mục PRIVATE thì người ngoài bị từ chối ngay. */
     if (item->owner_id == user_id) {
         return RESULT_OK;
     }
@@ -88,27 +89,27 @@ static Result check_one(int64_t user_id, const Resource *item, int need) {
         return FORBIDDEN;
     }
 
-    /* 1. Hợp quyền công khai (nếu PUBLIC) với quyền cấp riêng trong bảng acl (nếu có). */
-    int have = effective_public_perm(item);
+    /* Bước 2: Khởi tạo quyền từ chế độ PUBLIC (nếu có), sau đó tra thêm bảng acl để hợp bit. */
+    int have = effective_public_perm(item); /* Lấy quyền nền Public (0 nếu mục đang SHARED). */
     sqlite3_stmt *stmt =
         db_prepare("SELECT permissions FROM acl WHERE resource_id = ? AND user_id = ?");
     if (stmt == NULL) {
         return IO_ERROR;
     }
-    /* Gán (resource_id, user_id) để tra dòng quyền ACL đã cấp riêng cho người này. */
-    sqlite3_bind_int64(stmt, 1, item->id);
-    sqlite3_bind_int64(stmt, 2, user_id);
-    int step = sqlite3_step(stmt);
+    /* Bước 3: Gán (resource_id, user_id), chạy truy vấn và gộp quyền riêng bằng phép OR (|). */
+    sqlite3_bind_int64(stmt, 1, item->id); /* Gán ID tài nguyên vào dấu ? thứ 1. */
+    sqlite3_bind_int64(stmt, 2, user_id);  /* Gán ID người dùng vào dấu ? thứ 2. */
+    int step = sqlite3_step(stmt);         /* Thực thi SELECT lấy tối đa 1 dòng quyền riêng. */
     if (step == SQLITE_ROW) {
-        have |= sqlite3_column_int(stmt, 0);
+        have |= sqlite3_column_int(stmt, 0); /* Phép OR (|=): gộp quyền Share riêng vào Public. */
     }
-    sqlite3_finalize(stmt);
+    sqlite3_finalize(stmt); /* Hủy statement ngay sau khi đọc xong tránh rò rỉ RAM SQLite. */
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
         return IO_ERROR;
     }
 
-    /* 2. Phép & giữ lại các bit có ở cả hai; còn đủ need nghĩa là không thiếu quyền nào. */
-    if ((have & need) == need) {
+    /* Bước 4: Dùng phép AND (&) kiểm tra tất cả các bit yêu cầu trong need đều có mặt ở have. */
+    if ((have & need) == need) { /* Giữ lại các bit chung; bằng đúng need nghĩa là đủ mọi quyền. */
         return RESULT_OK;
     }
     return FORBIDDEN;
@@ -126,40 +127,41 @@ static Result check_one(int64_t user_id, const Resource *item, int need) {
  * @return RESULT_OK nếu được phép; FORBIDDEN nếu không; NOT_FOUND hoặc IO_ERROR.
  */
 Result acl_can(int64_t user_id, int64_t resource_id, Action action) {
+    /* Bước 1: Đọc metadata của tài nguyên đích từ SQLite (không tồn tại -> NOT_FOUND). */
     Resource item;
     Result r = resource_get(resource_id, &item);
     if (r != RESULT_OK) {
         return r;
     }
 
-    /* 1. Bốn việc này chỉ chủ được làm, dù người khác có quyền w. */
+    /* Bước 2: Chặn 4 thao tác định đoạt (RENAME/DELETE/MOVE/SHARE) nếu không phải chủ sở hữu. */
     int owner_only = (action == ACTION_RENAME || action == ACTION_DELETE ||
                       action == ACTION_MOVE || action == ACTION_SHARE);
     if (owner_only && item.owner_id != user_id) {
         return FORBIDDEN;
     }
 
-    /* 2. Vòng đầu xét chính mục đó với quyền cần có, các vòng sau xét thư mục cha với quyền x. */
+    /* Bước 3: Quy đổi action sang bitmask quyền cần thiết (r/w/x). */
     int need = action_perm(action);
     if (need == 0) {
         return FORBIDDEN;
     }
+    /* Bước 4: Lặp kiểm quyền tại nút hiện tại, rồi leo ngược lên các thư mục cha với PERM_X. */
     while (1) {
         r = check_one(user_id, &item, need);
         if (r != RESULT_OK) {
             return r;
         }
 
-        /* Mục của người khác chia sẻ trực tiếp (Direct Mount), hoặc đã tới root của mình thì dừng,
-         * để người được chia sẻ không bị chặn bởi các thư mục cha PRIVATE của chủ sở hữu. */
-        if (item.owner_id != user_id || item.parent_id == 0) {
+        /* Bước 5: Điểm dừng Direct Mount (chạm mục người khác chia sẻ trực tiếp) hoặc chạm root. */
+        if (item.owner_id != user_id || item.parent_id == 0) { /* Dừng leo, không xét cha PRIVATE. */
             return RESULT_OK;
         }
-        r = resource_get(item.parent_id, &item);
+        r = resource_get(item.parent_id, &item); /* Tải metadata thư mục cha để xét vòng kế tiếp. */
         if (r != RESULT_OK) {
             return r;
         }
-        need = PERM_X;
+        need = PERM_X; /* Với các thư mục cha phía trên chỉ cần quyền đi qua (x = 1). */
     }
 }
 
@@ -174,6 +176,7 @@ Result acl_can(int64_t user_id, int64_t resource_id, Action action) {
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN hoặc IO_ERROR.
  */
 static Result read_owned_resource(Client *c, const cJSON *args, Resource *out) {
+    /* Bước 1: Kiểm tra phiên đã đăng nhập và tham số id hợp lệ. */
     if (!c->authenticated) {
         return UNAUTHENTICATED;
     }
@@ -181,14 +184,15 @@ static Result read_owned_resource(Client *c, const cJSON *args, Resource *out) {
     if (!json_id(args, "id", &id)) {
         return BAD_REQUEST;
     }
+    /* Bước 2: Đọc tài nguyên từ DB và chặn mọi thao tác chia sẻ trên thư mục gốc root. */
     Result r = resource_get(id, out);
     if (r != RESULT_OK) {
         return r;
     }
-    if (out->parent_id == 0) {
-        /* Không cho phép chia sẻ hoặc đổi chế độ thư mục gốc root của tài khoản. */
+    if (out->parent_id == 0) { /* parent_id == 0 (NULL trong SQLite) là thư mục gốc root -> chặn. */
         return FORBIDDEN;
     }
+    /* Bước 3: Xác nhận người gọi đúng là chủ sở hữu (ACTION_SHARE chỉ chủ mới được phép). */
     return acl_can(c->user_id, id, ACTION_SHARE);
 }
 
@@ -200,10 +204,12 @@ static Result read_owned_resource(Client *c, const cJSON *args, Resource *out) {
  * @return RESULT_OK, BAD_REQUEST nếu thiếu, NOT_FOUND nếu không có người này, hoặc IO_ERROR.
  */
 static Result read_target_user(const cJSON *args, int64_t *user_id) {
+    /* Bước 1: Đọc chuỗi username từ JSON args. */
     const char *username = json_text(args, "username");
     if (username == NULL) {
         return BAD_REQUEST;
     }
+    /* Bước 2: Tra bảng users lấy id tương ứng (SQLITE_TRANSIENT để SQLite tự chép chuỗi an toàn). */
     sqlite3_stmt *stmt = db_prepare("SELECT id FROM users WHERE username = ?");
     if (stmt == NULL) {
         return IO_ERROR;
@@ -212,10 +218,10 @@ static Result read_target_user(const cJSON *args, int64_t *user_id) {
     int step = sqlite3_step(stmt);
     Result r = IO_ERROR;
     if (step == SQLITE_ROW) {
-        *user_id = sqlite3_column_int64(stmt, 0);
+        *user_id = sqlite3_column_int64(stmt, 0); /* Cột 0 là users.id tìm thấy. */
         r = RESULT_OK;
     } else if (step == SQLITE_DONE) {
-        r = NOT_FOUND;
+        r = NOT_FOUND; /* Chạy hết bảng không có dòng nào khớp -> người dùng không tồn tại. */
     }
     sqlite3_finalize(stmt);
     return r;
@@ -237,6 +243,7 @@ static Result read_target_user(const cJSON *args, int64_t *user_id) {
  */
 static Result list_targets(Client *c, const cJSON *args, const Resource *item,
                            int64_t ids[TREE_MAX], ResourceKind *kinds, int *count) {
+    /* Bước 1: Nếu không gửi recursive: true thì chỉ trả đúng 1 mục gốc đang thao tác. */
     *count = 0;
     if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(args, "recursive"))) {
         ids[0] = item->id;
@@ -247,14 +254,15 @@ static Result list_targets(Client *c, const cJSON *args, const Resource *item,
         return RESULT_OK;
     }
 
-    /* TreeSnapshot lớn (~2.7 MB) nên cấp phát trên heap thay vì đặt trên stack. */
-    TreeSnapshot *tree = malloc(sizeof(*tree));
+    /* Bước 2: Cấp phát TreeSnapshot (~2.7 MB) trên heap để tránh tràn stack rồi chụp cây DFS. */
+    TreeSnapshot *tree = malloc(sizeof(*tree)); /* Cấp phát trên heap, tuyệt đối không để stack. */
     if (tree == NULL) {
         return IO_ERROR;
     }
-    Result r = tree_snapshot(item->id, tree);
+    Result r = tree_snapshot(item->id, tree); /* Chụp toàn bộ cây con tối đa 5000 mục (DFS). */
+    /* Bước 3: Chỉ lọc những mục thuộc chủ sở hữu hiện tại, giữ nguyên file người khác tạo. */
     for (int i = 0; r == RESULT_OK && i < tree->count; ++i) {
-        if (tree->entries[i].resource.owner_id == c->user_id) {
+        if (tree->entries[i].resource.owner_id == c->user_id) { /* Bỏ qua đồ của user khác. */
             ids[*count] = tree->entries[i].resource.id;
             if (kinds != NULL) {
                 kinds[*count] = tree->entries[i].resource.kind;
@@ -262,7 +270,7 @@ static Result list_targets(Client *c, const cJSON *args, const Resource *item,
             *count = *count + 1;
         }
     }
-    free(tree);
+    free(tree); /* Giải phóng ngay 2.7 MB heap sau khi đã lọc xong mảng ID gọn nhẹ. */
     return r;
 }
 
@@ -327,14 +335,14 @@ static Result delete_all_grants(int64_t id) {
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN hoặc IO_ERROR.
  */
 Result handle_get_acl(Client *c, const cJSON *args, cJSON **data) {
-    /* 1. Kiểm tra người gọi là chủ sở hữu của mục này. */
+    /* Bước 1: Kiểm tra người gọi là chủ sở hữu của mục này (cấm trên root). */
     Resource item;
     Result r = read_owned_resource(c, args, &item);
     if (r != RESULT_OK) {
         return r;
     }
 
-    /* 2. Đọc danh sách những người đang có dòng quyền trên mục này từ bảng acl. */
+    /* Bước 2: Truy vấn JOIN bảng acl và users để lấy danh sách (username, permissions). */
     sqlite3_stmt *stmt = db_prepare("SELECT users.username, acl.permissions FROM acl "
                                     "JOIN users ON users.id = acl.user_id "
                                     "WHERE acl.resource_id = ? ORDER BY users.username");
@@ -343,21 +351,23 @@ Result handle_get_acl(Client *c, const cJSON *args, cJSON **data) {
     }
     sqlite3_bind_int64(stmt, 1, item.id);
 
-    *data = cJSON_CreateObject();
+    /* Bước 3: Khởi tạo JSON kết quả gồm id, visibility, public_permissions và mảng entries. */
+    *data = cJSON_CreateObject(); /* Tạo object JSON gắn vào *data để command.c đóng gói RESPONSE. */
     cJSON_AddNumberToObject(*data, "id", (double)item.id);
     cJSON_AddStringToObject(*data, "visibility", visibility_name(item.visibility));
     cJSON_AddNumberToObject(*data, "public_permissions", (double)effective_public_perm(&item));
-    cJSON *entries = cJSON_AddArrayToObject(*data, "entries");
+    cJSON *entries = cJSON_AddArrayToObject(*data, "entries"); /* Mảng danh sách người được share. */
 
-    /* Mỗi lần sqlite3_step trả SQLITE_ROW là lấy được một người; hết dữ liệu trả SQLITE_DONE. */
+    /* Bước 4: Đọc từng dòng kết quả (SQLITE_ROW) đưa vào mảng entries tới khi hết (SQLITE_DONE). */
     int step = sqlite3_step(stmt);
     while (step == SQLITE_ROW) {
         cJSON *entry = cJSON_CreateObject();
-        const char *username = (const char *)sqlite3_column_text(stmt, 0);
+        const char *username = (const char *)sqlite3_column_text(stmt, 0); /* Đọc cột 0: username. */
         cJSON_AddStringToObject(entry, "username", username);
-        cJSON_AddNumberToObject(entry, "permissions", sqlite3_column_int(stmt, 1));
+        cJSON_AddNumberToObject(entry, "permissions",
+                                sqlite3_column_int(stmt, 1)); /* Đọc cột 1: bitmask 1..7. */
         cJSON_AddItemToArray(entries, entry);
-        step = sqlite3_step(stmt);
+        step = sqlite3_step(stmt); /* Nhảy sang dòng tiếp theo trong bảng acl. */
     }
     sqlite3_finalize(stmt);
     if (step != SQLITE_DONE) {
@@ -375,7 +385,7 @@ Result handle_get_acl(Client *c, const cJSON *args, cJSON **data) {
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
  */
 Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
-    /* 1. Đọc và kiểm tra tham số. */
+    /* Bước 1: Kiểm tra người gọi là chủ sở hữu và tham số visibility thuộc 3 chế độ hợp lệ. */
     Resource item;
     Result r = read_owned_resource(c, args, &item);
     if (r != RESULT_OK) {
@@ -387,6 +397,7 @@ Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
          strcmp(visibility, "PUBLIC") != 0)) {
         return BAD_REQUEST;
     }
+    /* Bước 2: Nếu có truyền permissions thì chỉ hợp lệ khi visibility là PUBLIC và giá trị 1..7. */
     int is_public = (strcmp(visibility, "PUBLIC") == 0);
     int has_pub_perm = 0;
     int64_t pub_perm = 0;
@@ -396,6 +407,7 @@ Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
         }
         has_pub_perm = 1;
     }
+    /* Bước 3: Lập danh sách mục cần đổi (1 mục hoặc cả cây của chủ nếu recursive: true). */
     int64_t ids[TREE_MAX];
     ResourceKind kinds[TREE_MAX];
     int count = 0;
@@ -404,8 +416,8 @@ Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
         return r;
     }
 
-    /* 2. Đổi tất cả trong một transaction: hoặc cả cây đổi, hoặc không mục nào đổi. */
-    r = db_begin();
+    /* Bước 4: Chạy toàn bộ cập nhật trong 1 transaction (PUBLIC lưu quyền, PRIVATE xóa sạch acl). */
+    r = db_begin(); /* Mở transaction SQLite (BEGIN): lỗi giữa chừng sẽ hoàn tác toàn bộ. */
     if (r != RESULT_OK) {
         return r;
     }
@@ -414,13 +426,13 @@ Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
         if (is_public) {
             perm = has_pub_perm ? (int)pub_perm : default_public_perm(kinds[i]);
         }
-        r = save_visibility(ids[i], visibility, perm);
+        r = save_visibility(ids[i], visibility, perm); /* Ghi visibility + public_permissions mới. */
         if (r == RESULT_OK && strcmp(visibility, "PRIVATE") == 0) {
-            /* Thu hồi về riêng tư thì xóa sạch các quyền riêng lẻ đã cấp trước đó. */
-            r = delete_all_grants(ids[i]);
+            r = delete_all_grants(ids[i]); /* Chỉ xóa bảng acl khi đóng về PRIVATE. */
         }
     }
-    r = db_end(r);
+    /* Bước 5: COMMIT nếu mọi câu ghi đều OK, ngược lại ROLLBACK rồi trả {id}. */
+    r = db_end(r); /* r == RESULT_OK -> COMMIT; r != RESULT_OK -> ROLLBACK. */
     if (r != RESULT_OK) {
         return r;
     }
@@ -441,7 +453,7 @@ Result handle_set_visibility(Client *c, const cJSON *args, cJSON **data) {
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
  */
 Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
-    /* 1. Đọc và kiểm tra tham số. */
+    /* Bước 1: Kiểm tra chủ sở hữu, bitmask permissions (1..7) và tra user_id người nhận. */
     Resource item;
     Result r = read_owned_resource(c, args, &item);
     if (r != RESULT_OK) {
@@ -456,10 +468,11 @@ Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
     if (r != RESULT_OK) {
         return r;
     }
+    /* Bước 2: Chặn tự cấp quyền cho chính mình (chủ sở hữu luôn có sẵn toàn quyền). */
     if (user_id == c->user_id) {
-        /* Chủ sở hữu luôn có toàn quyền; chặn tự cấp quyền cho chính mình. */
         return BAD_REQUEST;
     }
+    /* Bước 3: Lập danh sách mục cần cấp (1 mục hoặc cả cây của chủ nếu recursive: true). */
     int64_t ids[TREE_MAX];
     int count = 0;
     r = list_targets(c, args, &item, ids, NULL, &count);
@@ -467,8 +480,8 @@ Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
         return r;
     }
 
-    /* 2. Với mỗi mục: ghi đè dòng quyền trong bảng acl; chỉ nâng PRIVATE -> SHARED. */
-    r = db_begin();
+    /* Bước 4: Mở transaction, ghi đè dòng quyền trong acl và nâng PRIVATE -> SHARED (giữ PUBLIC). */
+    r = db_begin(); /* Bắt đầu transaction SQLite (BEGIN). */
     if (r != RESULT_OK) {
         return r;
     }
@@ -476,16 +489,17 @@ Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
         sqlite3_stmt *stmt = db_prepare(
             "INSERT OR REPLACE INTO acl(resource_id, user_id, permissions) VALUES(?, ?, ?)");
         if (stmt == NULL) {
-            return db_end(IO_ERROR);
+            return db_end(IO_ERROR); /* Lỗi biên dịch SQL -> ROLLBACK ngay toàn bộ transaction. */
         }
-        sqlite3_bind_int64(stmt, 1, ids[i]);
-        sqlite3_bind_int64(stmt, 2, user_id);
-        sqlite3_bind_int64(stmt, 3, permissions);
-        r = db_finish_write(stmt);
+        sqlite3_bind_int64(stmt, 1, ids[i]);      /* ?1: ID tài nguyên đang cấp quyền. */
+        sqlite3_bind_int64(stmt, 2, user_id);     /* ?2: ID người nhận quyền. */
+        sqlite3_bind_int64(stmt, 3, permissions); /* ?3: bitmask quyền 1..7. */
+        r = db_finish_write(stmt);                /* Thực thi ghi và tự finalize statement. */
         if (r == RESULT_OK) {
-            r = promote_private_to_shared(ids[i]);
+            r = promote_private_to_shared(ids[i]); /* PRIVATE -> SHARED; đang PUBLIC thì giữ nguyên. */
         }
     }
+    /* Bước 5: COMMIT hoặc ROLLBACK rồi trả {id}. */
     r = db_end(r);
     if (r != RESULT_OK) {
         return r;
@@ -505,7 +519,7 @@ Result handle_grant(Client *c, const cJSON *args, cJSON **data) {
  *         FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
  */
 Result handle_revoke(Client *c, const cJSON *args, cJSON **data) {
-    /* 1. Đọc và kiểm tra tham số. */
+    /* Bước 1: Kiểm tra chủ sở hữu, tra user_id người bị thu hồi và lập danh sách mục. */
     Resource item;
     Result r = read_owned_resource(c, args, &item);
     if (r != RESULT_OK) {
@@ -523,20 +537,21 @@ Result handle_revoke(Client *c, const cJSON *args, cJSON **data) {
         return r;
     }
 
-    /* 2. Xóa dòng quyền của người đó ở từng mục trong một transaction. */
-    r = db_begin();
+    /* Bước 2: Xóa dòng quyền riêng trong bảng acl (không đụng tới quyền PUBLIC của mục). */
+    r = db_begin(); /* Bắt đầu transaction SQLite. */
     if (r != RESULT_OK) {
         return r;
     }
     for (int i = 0; r == RESULT_OK && i < count; ++i) {
         sqlite3_stmt *stmt = db_prepare("DELETE FROM acl WHERE resource_id = ? AND user_id = ?");
         if (stmt == NULL) {
-            return db_end(IO_ERROR);
+            return db_end(IO_ERROR); /* Lỗi SQL -> ROLLBACK ngay toàn bộ các mục trước đó. */
         }
-        sqlite3_bind_int64(stmt, 1, ids[i]);
-        sqlite3_bind_int64(stmt, 2, user_id);
+        sqlite3_bind_int64(stmt, 1, ids[i]);  /* ?1: ID tài nguyên cần gỡ quyền riêng. */
+        sqlite3_bind_int64(stmt, 2, user_id); /* ?2: ID người dùng bị thu hồi quyền. */
         r = db_finish_write(stmt);
     }
+    /* Bước 3: COMMIT hoặc ROLLBACK rồi trả {id}. */
     r = db_end(r);
     if (r != RESULT_OK) {
         return r;

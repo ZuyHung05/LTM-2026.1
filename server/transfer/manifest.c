@@ -58,17 +58,19 @@ static Result find_folder(int64_t parent_id, const char *name, int64_t *id) {
  * @return RESULT_OK nếu hợp lệ; NOT_FOUND nếu thiếu cha trung gian; BAD_REQUEST hoặc IO_ERROR.
  */
 static Result walk_path(char *path, int64_t *folder_id, char **name) {
+    /* Bước 1: Lặp tìm từng dấu '/' để tách tên thư mục trung gian và đi dần xuống trong SQLite. */
     char *slash;
     while ((slash = strchr(path, '/')) != NULL) {
-        *slash = '\0';
-        Result r = find_folder(*folder_id, path, folder_id);
+        *slash = '\0'; /* Cắt chuỗi tạm tại dấu '/' để path chỉ còn tên 1 thư mục cha trung gian. */
+        Result r = find_folder(*folder_id, path, folder_id); /* Cập nhật *folder_id xuống cấp con. */
         if (r != RESULT_OK) {
             return r;
         }
-        path = slash + 1;
+        path = slash + 1; /* Nhảy qua dấu '/' sang phần đường dẫn còn lại. */
     }
+    /* Bước 2: Phần còn lại là tên mục cuối cùng; kiểm tra tính hợp lệ trước khi trả về. */
     *name = path;
-    if (resource_valid_name(path)) {
+    if (resource_valid_name(path)) { /* Chặn tên rỗng, ".", "..", ký tự lạ. */
         return RESULT_OK;
     }
     return BAD_REQUEST;
@@ -148,20 +150,20 @@ Result handle_manifest_page(Client *c, const cJSON *args, cJSON **data) {
     cJSON *ids = cJSON_AddArrayToObject(*data, "folder_ids");
 
     /* Gom cả trang vào một transaction: một mục lỗi thì hoàn tác toàn bộ thư mục của trang đó. */
-    Result r = db_begin();
+    Result r = db_begin(); /* Mở transaction SQLite cho cả trang manifest. */
     if (r != RESULT_OK) {
         return r;
     }
     const cJSON *entry = NULL;
-    cJSON_ArrayForEach(entry, entries) {
+    cJSON_ArrayForEach(entry, entries) { /* Duyệt tuần tự từng mục (cha luôn đứng trước con). */
         int64_t folder_id = 0;
         r = add_entry(c, root_id, entry, &folder_id);
         if (r != RESULT_OK) {
-            break;
+            break; /* Dừng ngay khi gặp mục lỗi để db_end() bên dưới ROLLBACK cả trang. */
         }
         cJSON_AddItemToArray(ids, cJSON_CreateNumber((double)folder_id));
     }
-    return db_end(r);
+    return db_end(r); /* OK -> COMMIT; lỗi -> ROLLBACK không để lại thư mục rác. */
 }
 
 /* ==================== 2. Tải cây thư mục xuống (GET_MANIFEST) ==================== */
@@ -219,12 +221,12 @@ static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *
         if (r != RESULT_OK) {
             return r;
         }
-        if (!entry_path(tree, *index, path)) {
+        if (!entry_path(tree, *index, path)) { /* Ghép đường dẫn tương đối "goc/con/file". */
             return TOO_LARGE;
         }
         /* Nhân đôi độ dài vì ký tự đặc biệt như dấu " khi escape sang JSON chiếm 2 byte. */
         used += 2 * strlen(path) + 100;
-        if (used > PAGE_BYTES) {
+        if (used > PAGE_BYTES) { /* Vượt ngưỡng 14 KB (< 16 KB frame) -> ngắt trang tại đây. */
             return RESULT_OK;
         }
 
@@ -251,6 +253,7 @@ static Result fill_page(Client *c, const TreeSnapshot *tree, int *index, cJSON *
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, TOO_LARGE hoặc IO_ERROR.
  */
 Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
+    /* Bước 1: Kiểm tra đăng nhập và đọc tham số id (thư mục gốc) cùng cursor phân trang. */
     if (!c->authenticated) {
         return UNAUTHENTICATED;
     }
@@ -261,8 +264,7 @@ Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
         return BAD_REQUEST;
     }
 
-    /* Chụp lại cả cây DFS rồi cắt trang từ vị trí cursor; trường total giúp client phát hiện
-     * nếu cây thư mục vừa bị ai đó thêm/xóa giữa hai lần xin trang. */
+    /* Bước 2: Cấp phát TreeSnapshot (~2.7 MB) trên heap và chụp toàn bộ cây thư mục theo DFS. */
     TreeSnapshot *tree = malloc(sizeof(*tree));
     if (tree == NULL) {
         return IO_ERROR;
@@ -270,6 +272,7 @@ Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
 
     Result r = tree_snapshot(id, tree);
     int index = (int)cursor;
+    /* Bước 3: Điền 1 trang entries (<= 14 KB), gắn next_cursor (hoặc null) và tổng số mục total. */
     if (r == RESULT_OK) {
         *data = cJSON_CreateObject();
         r = fill_page(c, tree, &index, cJSON_AddArrayToObject(*data, "entries"));
@@ -280,6 +283,7 @@ Result handle_get_manifest(Client *c, const cJSON *args, cJSON **data) {
         }
         cJSON_AddNumberToObject(*data, "total", tree->count);
     }
+    /* Bước 4: Giải phóng snapshot trên heap và trả kết quả. */
     free(tree);
     return r;
 }
