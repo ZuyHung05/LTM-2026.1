@@ -152,10 +152,10 @@ function askText(title, value, okText, required = true) {
   return answer;
 }
 
-async function askConfirm(title, text, okText) {
+async function askConfirm(title, text, okText, buttonClass = 'danger') {
   $('ask-input').hidden = true;
   $('ask-input').required = false;
-  $('ask-ok').className = 'danger';
+  $('ask-ok').className = buttonClass;
   return await openAsk(title, text, okText) !== null;
 }
 
@@ -274,7 +274,8 @@ function requestPage(target, cursor, limit) {
   return send('SEARCH', {...args, query: target.query});
 }
 
-/* Đường dẫn dài có thể làm một trang vượt 16 KiB: xin lại trang nhỏ hơn. */
+/* Đường dẫn quá dài có thể làm JSON của một trang vượt giới hạn frame CONTROL_MAX (16 KiB);
+ * khi server báo TOO_LARGE thì tự động chia đôi limit và xin lại trang nhỏ hơn. */
 async function listPage(target, cursor) {
   for (let limit = 20; ; limit = Math.floor(limit / 2)) {
     try {
@@ -285,7 +286,8 @@ async function listPage(target, cursor) {
   }
 }
 
-/* Chuyển tới nơi khác. Tải xong mới đổi place, nên nếu bị từ chối thì vẫn ở chỗ cũ. */
+/* Chuyển tới nơi xem mới: tải xong mới cập nhật place để nếu bị FORBIDDEN thì vẫn đứng ở chỗ cũ.
+ * Biến đếm loadNumber giúp bỏ qua các phản hồi về muộn khi người dùng bấm chuyển mục liên tiếp. */
 async function goTo(target) {
   loadNumber++;
   const myNumber = loadNumber;
@@ -440,10 +442,11 @@ function itemChoices(item) {
   return choices;
 }
 
+/* Đổi số byte sang đơn vị thập phân SI (chia 1000) để khớp chính xác các mốc 10 MB, 30 GB. */
 function formatSize(bytes) {
-  const units = ['B', 'KB', 'MB', 'GB'];
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
-  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  while (bytes >= 1000 && i < units.length - 1) { bytes /= 1000; i++; }
   let decimals = 1;
   if (i === 0) {
     decimals = 0;
@@ -602,7 +605,7 @@ on('clear-transfers', 'click', () => {
   $('transfer-panel').hidden = $('transfers').children.length === 0;
 });
 
-/* Chạy action cho từng phần tử, cùng lúc tối đa PARALLEL_FILES; trả danh sách lỗi {item, reason}. */
+/* Chạy action song song tối đa PARALLEL_FILES (2 worker khớp 2 kết nối TCP data của phiên Web). */
 async function runParallel(list, action) {
   const waiting = [...list];
   const failures = [];
@@ -620,9 +623,29 @@ async function runParallel(list, action) {
   return failures;
 }
 
+/* Truyền một danh sách file và cho phép tải bù riêng các file bị lỗi nếu rớt giữa chừng,
+ * tránh phải tải lại từ đầu cả thư mục (vốn sẽ bị CONFLICT do cây thư mục đã được tạo). */
+async function runBatchWithRetry(list, action, labelOf) {
+  let pending = list;
+  while (pending.length > 0) {
+    const failures = await runParallel(pending, action);
+    if (failures.length === 0) return [];
+    const details = failures.map(f => `${labelOf(f.item)}: ${f.reason}`).join('; ');
+    const retry = await askConfirm(
+      `Có ${failures.length} file bị lỗi`,
+      `${details}. Bạn có muốn thử tải lại riêng các file bị lỗi này không?`,
+      'Tải lại file lỗi',
+      'primary',
+    );
+    if (!retry) return failures;
+    pending = failures.map(f => f.item);
+  }
+  return [];
+}
+
 /* ---------- Upload ---------- */
 
-/* Dùng XMLHttpRequest vì fetch không báo tiến độ upload. */
+/* Dùng XMLHttpRequest thay vì fetch() để đọc được sự kiện tiến độ chiều gửi (xhr.upload.onprogress). */
 function uploadFile(parentId, file) {
   const transfer = addTransfer('upload', file.name, file.size);
   return new Promise((resolve, reject) => {
@@ -634,7 +657,7 @@ function uploadFile(parentId, file) {
     xhr.onload = () => {
       const reply = JSON.parse(xhr.responseText);
       if (!reply.ok) return fail(new Error(ERRORS[reply.code] || reply.code));
-      transfer.finish(); // Server đã kiểm tra SHA-256 và lưu file.
+      transfer.finish(); // Server C đã đối chiếu khớp SHA-256 và commit vào SQLite.
       resolve();
     };
     xhr.send(file);
@@ -643,7 +666,11 @@ function uploadFile(parentId, file) {
 
 async function uploadFiles(files) {
   const folderId = currentFolder().id;
-  const failures = await runParallel(files, file => uploadFile(folderId, file));
+  const failures = await runBatchWithRetry(
+    files,
+    file => uploadFile(folderId, file),
+    file => file.name,
+  );
   if (failures.length > 0) {
     const details = failures.map(f => `${f.item.name} (${f.reason})`).join('; ');
     showMessage(`Tải lên lỗi ${failures.length} file: ${details}`, true);
@@ -707,8 +734,11 @@ on('upload-folder', 'click', async () => {
   }
   entries.forEach((entry, i) => { entry.folderId = folder_ids[i]; });
   const files = entries.filter(entry => entry.kind === 'FILE');
-  const failures = await runParallel(files, async entry =>
-    uploadFile(entry.folderId, await entry.handle.getFile()));
+  const failures = await runBatchWithRetry(
+    files,
+    async entry => uploadFile(entry.folderId, await entry.handle.getFile()),
+    entry => entry.path,
+  );
   if (failures.length > 0) {
     const details = failures.map(f => `${f.item.path}: ${f.reason}`).join('; ');
     showMessage(`Thư mục "${folder.name}" chưa đủ (${failures.length}/${files.length} file lỗi): ${details}`, true);
@@ -720,7 +750,8 @@ on('upload-folder', 'click', async () => {
 
 /* ---------- Download ---------- */
 
-/* Ghi thẳng từng khúc xuống đĩa nên file lớn không nằm trong RAM. */
+/* Đọc ReadableStream từ fetch() và ghi thẳng từng khúc xuống ổ cứng qua File System Access API
+ * nên tải file 30 GB không tốn RAM trình duyệt; nếu đứt luồng hoặc sai SHA-256 thì abort() xóa file dở. */
 async function saveFile(id, name, size, fileHandle) {
   const transfer = addTransfer('download', name, size);
   let writer = null;
@@ -772,8 +803,16 @@ async function downloadFolder(item) {
     if (entry.kind === 'DIR') folders[entry.path] = await parent.getDirectoryHandle(name, {create: true});
     else files.push({...entry, name, parent});
   }
-  const failures = await runParallel(files, async file =>
-    saveFile(file.id, file.name, file.size, await file.parent.getFileHandle(file.name, {create: true})));
+  const failures = await runBatchWithRetry(
+    files,
+    async file => saveFile(
+      file.id,
+      file.name,
+      file.size,
+      await file.parent.getFileHandle(file.name, {create: true}),
+    ),
+    file => file.path,
+  );
   if (failures.length > 0) {
     const details = failures.map(f => `${f.item.path}: ${f.reason}`).join('; ');
     showMessage(`Tải về "${item.name}" chưa đủ (${failures.length}/${files.length} file lỗi): ${details}`, true);

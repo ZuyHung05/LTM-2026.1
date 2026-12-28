@@ -1,6 +1,6 @@
-"""Cầu nối HTTP và TCP: trình duyệt không mở được socket TCP nên app này chuyển tiếp hộ.
+"""Cầu nối HTTP <-> TCP: trình duyệt không mở được raw TCP socket nên Flask chuyển tiếp hộ.
 
-Không có luật nghiệp vụ ở đây; mọi kiểm tra quyền nằm ở server C.
+Toàn bộ xác thực, phân quyền ACL, khóa tranh chấp và lưu trữ nằm ở C File Server.
 Chạy: python3 app.py <server_host> <server_port> [web_port]
 """
 import queue
@@ -14,20 +14,30 @@ from flask import Flask, Response, jsonify, request
 
 from tcp_client import FileClient, ServerError
 
-IDLE_SECONDS = 30 * 60  # Đóng phiên bỏ quên để trả kết nối cho server C (tối đa 30).
-DATA_CONNECTIONS = 2  # Truyền song song tối đa 2 file cho mỗi phiên web.
-HTTP_STATUS = {'BAD_REQUEST': 400, 'UNAUTHENTICATED': 401, 'FORBIDDEN': 403, 'NOT_FOUND': 404,
-               'CONFLICT': 409, 'BUSY': 409, 'TOO_LARGE': 413}
-# Các lệnh có đường dẫn HTTP riêng, không cho gọi qua /api/command.
-RESERVED = {'LOGIN', 'LOGOUT', 'UPLOAD_BEGIN', 'DOWNLOAD_BEGIN', 'CANCEL',
-            'MANIFEST_PAGE', 'GET_MANIFEST'}
+IDLE_SECONDS = 30 * 60  # Tự thu hồi phiên không hoạt động sau 30 phút để trả slot cho server C.
+DATA_CONNECTIONS = 2    # Số kết nối TCP truyền dữ liệu song song của mỗi phiên Web.
+HTTP_STATUS = {
+    'BAD_REQUEST': 400,
+    'UNAUTHENTICATED': 401,
+    'FORBIDDEN': 403,
+    'NOT_FOUND': 404,
+    'CONFLICT': 409,
+    'BUSY': 409,
+    'TOO_LARGE': 413,
+}
+# Các lệnh điều khiển vòng đời phiên hoặc luồng truyền file nhiều bước phải đi qua route riêng,
+# tuyệt đối không cho gọi trực tiếp qua /api/command để tránh làm lệch trạng thái socket.
+RESERVED = {
+    'LOGIN', 'LOGOUT', 'UPLOAD_BEGIN', 'DOWNLOAD_BEGIN', 'CANCEL',
+    'MANIFEST_PAGE', 'GET_MANIFEST',
+}
 
 app = Flask(__name__, static_folder='static', static_url_path='')
-sessions = {}  # mã phiên trong cookie -> Session
+sessions = {}  # mã phiên trong cookie sid -> đối tượng Session
 
 
 class Session:
-    """Một phiên web: 1 kết nối cho lệnh và 2 kết nối cho truyền file."""
+    """Một phiên Web giữ 3 kết nối TCP đã LOGIN: 1 cho lệnh điều khiển, 2 cho truyền file."""
 
     def __init__(self, username, password):
         self.last_used = time.monotonic()
@@ -35,6 +45,8 @@ class Session:
         self.data = queue.Queue()
         self.connections = []
         try:
+            # Mở sẵn 1 kết nối control + 2 kết nối data và đăng nhập cùng tài khoản ngay từ đầu,
+            # nhờ vậy cầu nối không bao giờ phải lưu giữ mật khẩu của người dùng trong RAM.
             for _ in range(1 + DATA_CONNECTIONS):
                 client = FileClient(*app.config['SERVER'])
                 self.connections.append(client)
@@ -46,31 +58,51 @@ class Session:
         for client in self.connections[1:]:
             self.data.put(client)
 
+    def is_busy(self):
+        """Trả True nếu phiên đang thực hiện lệnh control hoặc đang truyền ít nhất 1 file."""
+        return self.lock.locked() or self.data.qsize() < DATA_CONNECTIONS
+
     def command(self, cmd, args):
-        with self.lock:  # Mỗi lúc chỉ một request trên kết nối lệnh.
+        """Gửi một lệnh JSON trên kết nối control; dùng Lock vì mỗi socket chỉ chạy 1 request/lần."""
+        with self.lock:
             return self.control.request(cmd, **args)
 
     def close(self):
+        """Đóng cả 3 kết nối TCP để server C dọn dẹp phiên và giải phóng 3 slot trong clients[30]."""
         for client in self.connections:
             client.close()
 
 
+def json_body():
+    """Đọc thân HTTP dạng JSON object; nếu rỗng hoặc sai kiểu thì trả lỗi 400 BAD_REQUEST."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ServerError('BAD_REQUEST')
+    return body
+
+
 def close_unused_sessions():
-    """Đóng phiên cũ của trình duyệt này và các phiên quá lâu không dùng, trừ khi đang truyền file."""
+    """Đóng phiên cũ của chính trình duyệt này và quét dọn các phiên nhàn rỗi quá 30 phút."""
     old_sid = request.cookies.get('sid')
     now = time.monotonic()
     for sid, session in list(sessions.items()):
-        busy = session.lock.locked() or session.data.qsize() < DATA_CONNECTIONS
-        if sid == old_sid or (now - session.last_used > IDLE_SECONDS and not busy):
+        if sid == old_sid or (now - session.last_used > IDLE_SECONDS and not session.is_busy()):
             sessions.pop(sid, None)
             session.close()
 
 
 def current_session():
-    session = sessions.get(request.cookies.get('sid'))
+    """Lấy phiên hiện tại từ cookie sid và kiểm tra ngay thời hạn nhàn rỗi 30 phút."""
+    sid = request.cookies.get('sid')
+    session = sessions.get(sid)
     if session is None:
         raise ServerError('UNAUTHENTICATED')
-    session.last_used = time.monotonic()
+    now = time.monotonic()
+    if now - session.last_used > IDLE_SECONDS and not session.is_busy():
+        sessions.pop(sid, None)
+        session.close()
+        raise ServerError('UNAUTHENTICATED')
+    session.last_used = now
     return session
 
 
@@ -81,7 +113,7 @@ def server_error(error):
 
 @app.errorhandler(OSError)
 def connection_error(_error):
-    """Mất kết nối tới server C: bỏ phiên, người dùng đăng nhập lại."""
+    """Mất kết nối TCP tới server C: xóa phiên hỏng để người dùng đăng nhập lại."""
     session = sessions.pop(request.cookies.get('sid'), None)
     if session is not None:
         session.close()
@@ -95,21 +127,33 @@ def index():
 
 @app.post('/api/register')
 def register():
+    """Mở 1 kết nối TCP ngắn hạn để đăng ký tài khoản rồi đóng ngay, không giữ slot."""
+    body = json_body()
+    username = body.get('username')
+    password = body.get('password')
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise ServerError('BAD_REQUEST')
     client = FileClient(*app.config['SERVER'])
     try:
-        return jsonify(ok=True, data=client.request('REGISTER', **request.get_json()))
+        return jsonify(ok=True, data=client.request('REGISTER', username=username,
+                                                    password=password))
     finally:
         client.close()
 
 
 @app.post('/api/login')
 def login():
-    body = request.get_json()
+    body = json_body()
+    username = body.get('username')
+    password = body.get('password')
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise ServerError('BAD_REQUEST')
     close_unused_sessions()
-    session = Session(body.get('username'), body.get('password'))
+    session = Session(username, password)
     sid = secrets.token_urlsafe(32)
     sessions[sid] = session
     reply = jsonify(ok=True, data=session.profile)
+    # HttpOnly ngăn JS đọc trộm cookie; SameSite=Strict chặn giả mạo request chéo trang (CSRF).
     reply.set_cookie('sid', sid, httponly=True, samesite='Strict')
     return reply
 
@@ -124,18 +168,28 @@ def logout():
 
 @app.post('/api/command')
 def command():
-    body = request.get_json()
-    if body['cmd'] in RESERVED:
+    body = json_body()
+    cmd = body.get('cmd')
+    args = body.get('args')
+    if not isinstance(cmd, str) or cmd in RESERVED or not isinstance(args, dict):
         raise ServerError('BAD_REQUEST')
-    return jsonify(ok=True, data=current_session().command(body['cmd'], body['args']))
+    return jsonify(ok=True, data=current_session().command(cmd, args))
 
 
 @app.post('/api/manifest')
 def send_manifest():
-    body = request.get_json()
+    body = json_body()
+    parent_id = body.get('parent_id')
+    entries = body.get('entries')
+    if type(parent_id) is not int or not isinstance(entries, list):
+        raise ServerError('BAD_REQUEST')
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get('path'), str)
+                or not isinstance(entry.get('kind'), str)):
+            raise ServerError('BAD_REQUEST')
     session = current_session()
     with session.lock:
-        ids = session.control.send_manifest(body['parent_id'], body['entries'])
+        ids = session.control.send_manifest(parent_id, entries)
     return jsonify(ok=True, data={'folder_ids': ids})
 
 
@@ -148,19 +202,27 @@ def get_manifest(folder_id):
 
 @app.put('/api/upload')
 def upload():
-    """Thân request là nội dung file; đọc tới đâu gửi sang server C tới đó."""
-    session = current_session()
-    client = session.data.get()  # Chờ tới khi có một kết nối truyền file rảnh.
+    """Stream thẳng thân HTTP sang kết nối TCP data theo từng khúc 64 KiB, không nạp vào RAM."""
+    name = request.args.get('name')
     try:
-        file_id = client.upload(int(request.args['parent_id']), request.args['name'],
-                                request.content_length or 0, request.stream)
+        parent_id = int(request.args['parent_id'])
+    except (KeyError, ValueError):
+        raise ServerError('BAD_REQUEST')
+    size = request.content_length or 0
+    if not name or size < 0:
+        raise ServerError('BAD_REQUEST')
+
+    session = current_session()
+    client = session.data.get()  # Mượn 1 trong 2 kết nối data; đầy thì chờ tới khi có luồng xong.
+    try:
+        file_id = client.upload(parent_id, name, size, request.stream)
         return jsonify(ok=True, data={'id': file_id})
     finally:
-        session.data.put(client)
+        session.data.put(client)  # Luôn trả kết nối về hàng đợi kể cả khi bị ngắt giữa chừng.
 
 
 def stream_file(session, client):
-    """Trả từng khúc; xong, lỗi hay bị ngắt đều đưa kết nối về hàng đợi."""
+    """Generator trả từng khúc dữ liệu download và đảm bảo trả kết nối về pool khi kết thúc."""
     try:
         yield from client.download_chunks()
     finally:
@@ -169,7 +231,9 @@ def stream_file(session, client):
 
 @app.get('/api/download/<int:file_id>')
 def download(file_id):
-    if request.method == 'HEAD':  # Flask tự nhận HEAD cho route GET nhưng không chạy generator.
+    # Flask tự ánh xạ HEAD vào route GET nhưng không chạy thân generator stream_file(),
+    # nếu không chặn sẽ làm kẹt kết nối client đã lấy ra khỏi hàng đợi session.data.
+    if request.method == 'HEAD':
         return Response(status=405)
     session = current_session()
     client = session.data.get()

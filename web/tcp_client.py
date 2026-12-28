@@ -1,16 +1,16 @@
-"""Client TCP của File Server: đóng gói frame Type-Length-Payload như docs/protocol.md."""
+"""Client TCP của File Server: đóng gói/giải mã frame Type-Length-Payload theo docs/protocol.md."""
 import hashlib
 import json
 import socket
 import struct
 
 REQUEST, RESPONSE, FILE_DATA, FILE_END = 1, 2, 3, 4
-CHUNK = 65536
-PAGE_BYTES = 14000
+CHUNK = 65536       # Khớp DATA_MAX (64 KiB) của server C.
+PAGE_BYTES = 14000  # Nhỏ hơn CONTROL_MAX (16 KiB) để mỗi trang manifest luôn vừa 1 frame.
 
 
 class ServerError(Exception):
-    """Server trả ok=false; `code` là mã lỗi trong giao thức."""
+    """Ngoại lệ biểu diễn phản hồi `ok=false` từ server C; `code` là mã lỗi giao thức."""
 
     def __init__(self, code):
         super().__init__(code)
@@ -18,20 +18,22 @@ class ServerError(Exception):
 
 
 class FileClient:
-    """Một kết nối TCP tới File Server; mỗi lúc chỉ một luồng được dùng."""
+    """Một kết nối TCP tới C File Server; tại một thời điểm chỉ một luồng được sử dụng."""
 
     def __init__(self, host, port):
         self.sock = socket.create_connection((host, port))
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # Gửi ngay frame nhỏ.
+        # Tắt thuật toán Nagle để các frame lệnh nhỏ gửi đi ngay lập tức, không bị gom trễ ~40 ms.
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def close(self):
         self.sock.close()
 
     def send_frame(self, kind, payload):
+        """Đóng gói header 5 byte ('!BI' = 1B uint8 + 4B uint32 big-endian) kèm payload."""
         self.sock.sendall(struct.pack('!BI', kind, len(payload)) + payload)
 
     def recv_exact(self, size):
-        """TCP là dòng byte nên phải nhận lặp tới khi đủ."""
+        """TCP là dòng byte (có thể cắt gói), nên phải lặp recv() cho tới khi gom đủ `size` byte."""
         data = bytearray()
         while len(data) < size:
             part = self.sock.recv(size - len(data))
@@ -41,11 +43,12 @@ class FileClient:
         return bytes(data)
 
     def recv_frame(self):
+        """Đọc 5 byte header trước để biết độ dài `length`, sau đó đọc đúng `length` byte payload."""
         kind, length = struct.unpack('!BI', self.recv_exact(5))
         return kind, self.recv_exact(length)
 
     def read_response(self):
-        """Đọc RESPONSE; trả `data` hoặc ném ServerError."""
+        """Đọc frame RESPONSE JSON; trả `data` nếu `ok=true`, ngược lại ném ServerError(code)."""
         _, payload = self.recv_frame()
         reply = json.loads(payload)
         if not reply['ok']:
@@ -53,12 +56,13 @@ class FileClient:
         return reply['data']
 
     def request(self, cmd, **args):
+        """Gửi một lệnh điều khiển REQUEST `{cmd, args}` và chờ nhận lại RESPONSE."""
         body = json.dumps({'cmd': cmd, 'args': args}, ensure_ascii=False)
         self.send_frame(REQUEST, body.encode())
         return self.read_response()
 
     def upload(self, parent_id, name, size, stream):
-        """Gửi file theo từng khúc 64 KiB; trả ID file mới."""
+        """Stream file lên server theo từng khúc 64 KiB kèm SHA-256; trả ID tài nguyên mới."""
         self.request('UPLOAD_BEGIN', parent_id=parent_id, name=name, size=size)
         sha256 = hashlib.sha256()
         sent = 0
@@ -68,18 +72,25 @@ class FileClient:
                 sha256.update(chunk)
                 sent += len(chunk)
         except Exception:
-            self.request('CANCEL')  # Nguồn dữ liệu bị ngắt: bỏ file tạm, giữ kết nối.
+            # Trình duyệt ngắt upload giữa chừng: gửi CANCEL để server xóa file tạm .part
+            # nhưng vẫn giữ sống kết nối TCP này cho các lượt truyền tiếp theo trong pool.
+            self.request('CANCEL')
             raise
         end = {'size': sent, 'sha256': sha256.hexdigest()}
         self.send_frame(FILE_END, json.dumps(end).encode())
         return self.read_response()['id']
 
     def download_begin(self, file_id):
-        """Trả {name, size, sha256}; sau đó phải đọc hết download_chunks()."""
+        """Khởi động tải file `{name, size, sha256}`; sau bước này bắt buộc đọc hết download_chunks."""
         return self.request('DOWNLOAD_BEGIN', id=file_id)
 
     def download_chunks(self):
-        """Sinh từng khúc dữ liệu; giữ lại khúc cuối tới khi kích thước và SHA-256 đã khớp."""
+        """Sinh từng khúc dữ liệu; giữ lại khúc cuối tới khi đối chiếu khớp kích thước và SHA-256.
+
+        Vì HTTP đã gửi mã 200 OK ngay đầu luồng, việc giữ lại khúc `last` giúp nếu phát hiện lệch
+        SHA-256 ở FILE_END thì generator ném lỗi làm đứt luồng trước khi trình duyệt nhận đủ Content-Length,
+        nhờ vậy trình duyệt tự hủy file hỏng thay vì lưu nhầm thành công.
+        """
         sha256 = hashlib.sha256()
         size = 0
         last = b''
@@ -96,7 +107,8 @@ class FileClient:
                 size += len(payload)
         finally:
             if kind == FILE_DATA:
-                self.cancel_download()  # Người nhận dừng giữa chừng.
+                # Người dùng đóng tab/hủy tải trên trình duyệt khi server vẫn đang bơm FILE_DATA.
+                self.cancel_download()
         end = json.loads(payload)
         if kind == RESPONSE:
             raise ServerError(end['code'])
@@ -106,13 +118,13 @@ class FileClient:
             yield last
 
     def cancel_download(self):
-        """Gửi CANCEL rồi bỏ các khúc còn trên đường tới khi gặp RESPONSE."""
+        """Gửi CANCEL và đọc bỏ các frame FILE_DATA còn đang bay trên đường ống tới khi gặp RESPONSE."""
         self.send_frame(REQUEST, b'{"cmd":"CANCEL","args":{}}')
         while self.recv_frame()[0] != RESPONSE:
             pass
 
     def send_manifest(self, parent_id, entries):
-        """Gửi [{path, kind}] (cha trước con) theo từng trang; trả danh sách folder_id."""
+        """Chia danh sách `[{path, kind}]` (cha trước con) thành nhiều trang <= 14 KB gửi lên server."""
         folder_ids, page, used = [], [], 0
         for entry in entries:
             cost = 2 * len(entry['path'].encode()) + 100
@@ -128,12 +140,13 @@ class FileClient:
         return folder_ids
 
     def get_manifest(self, folder_id):
-        """Đọc hết các trang manifest; trả [{id, path, kind, size}]."""
+        """Tải lần lượt từng trang manifest của thư mục; trả danh sách `[{id, path, kind, size}]`."""
         entries, args, total = [], {}, None
         while True:
             data = self.request('GET_MANIFEST', id=folder_id, **args)
             if total is not None and data['total'] != total:
-                raise ServerError('CONFLICT')  # Cây vừa bị sửa giữa hai trang.
+                # Cây thư mục vừa bị người khác thêm/xóa mục ở giữa hai lần xin trang.
+                raise ServerError('CONFLICT')
             total = data['total']
             entries += data['entries']
             if data['next_cursor'] is None:

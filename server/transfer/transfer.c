@@ -17,13 +17,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Trạng thái của một lần truyền; mỗi kết nối có tối đa một lần truyền. */
+/* ==================== 1. Trạng thái và dọn dẹp ==================== */
+
+/* Trạng thái của một lần truyền; mỗi kết nối có tối đa một lần truyền tại một thời điểm. */
 struct Transfer {
     int is_upload;
     FILE *file;
-    uint64_t size; /* Kích thước cả file. */
+    uint64_t size; /* Kích thước cả file (64-bit để hỗ trợ file > 4 GB, tới 30 GB+). */
     uint64_t done; /* Số byte đã nhận (upload) hoặc đã đọc để gửi (download). */
-    Result result; /* Lỗi khi đang nhận; báo cho client lúc FILE_END. */
+    Result result; /* Lỗi phát sinh khi đang nhận; giữ lại để báo lúc gặp FILE_END. */
 
     /* Chỉ dùng khi upload. */
     int64_t parent_id;
@@ -45,15 +47,23 @@ struct Transfer {
  */
 void transfer_cleanup(Client *c) {
     struct Transfer *t = c->transfer;
-    if (t == NULL) return;
+    if (t == NULL) {
+        return;
+    }
     int slot = (int)(c - clients);
-    if (t->file != NULL) fclose(t->file);
+    if (t->file != NULL) {
+        fclose(t->file);
+    }
     if (t->is_upload) {
         EVP_MD_CTX_free(t->hash);
-        if (t->temp_path[0] != '\0') storage_remove_temp(t->temp_path); /* Xóa tệp tạm nếu upload chưa commit. */
-        reservation_release(t->parent_id, t->name, slot);               /* Nhả giữ chỗ tên trong RAM. */
+        if (t->temp_path[0] != '\0') {
+            /* Xóa tệp tạm nếu lượt upload bị hủy hoặc lỗi trước khi commit. */
+            storage_remove_temp(t->temp_path);
+        }
+        reservation_release(t->parent_id, t->name, slot);
     } else {
-        lock_release(t->resource_id, slot); /* Nhả khóa đọc LOCK_READ sau khi download xong/hủy. */
+        /* Nhả khóa đọc LOCK_READ để chủ file có thể xóa/đổi tên/di chuyển lại bình thường. */
+        lock_release(t->resource_id, slot);
     }
     free(t);
     c->transfer = NULL;
@@ -66,13 +76,15 @@ void transfer_cleanup(Client *c) {
  */
 void transfer_abort(Client *c) {
     struct Transfer *t = c->transfer;
-    if (t == NULL) return;
-    if (t->is_upload) {
-        audit_log(c->user_id, "UPLOAD", 0, IO_ERROR, NULL); /* Ghi audit UPLOAD bị hủy/đứt mạng. */
-    } else {
-        audit_log(c->user_id, "DOWNLOAD", t->resource_id, IO_ERROR, NULL); /* Ghi audit DOWNLOAD bị hủy/đứt mạng. */
+    if (t == NULL) {
+        return;
     }
-    transfer_cleanup(c); /* Đóng file, xóa tạm/nhả khóa và free c->transfer. */
+    if (t->is_upload) {
+        audit_log(c->user_id, "UPLOAD", 0, IO_ERROR, NULL);
+    } else {
+        audit_log(c->user_id, "DOWNLOAD", t->resource_id, IO_ERROR, NULL);
+    }
+    transfer_cleanup(c);
 }
 
 /**
@@ -84,12 +96,15 @@ void transfer_abort(Client *c) {
  */
 static int read_size(const cJSON *args, uint64_t *size) {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(args, "size");
-    /* JSON lưu số dạng double, chỉ chính xác tới 2^53 - 1 (khoảng 9 triệu GB). */
-    if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > 9007199254740991.0)
+    /* JSON lưu số dạng double IEEE-754, chỉ chính xác tuyệt đối tới 2^53 - 1 (~9 triệu GB). */
+    if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > 9007199254740991.0) {
         return 0;
+    }
     *size = (uint64_t)item->valuedouble;
     return (double)*size == item->valuedouble;
 }
+
+/* ==================== 2. Tải file lên (Upload) ==================== */
 
 /**
  * @brief Xử lý UPLOAD_BEGIN `{parent_id?, name, size}`: kiểm quyền, giữ tên, mở file tạm.
@@ -99,49 +114,54 @@ static int read_size(const cJSON *args, uint64_t *size) {
  * @param[in,out] c     Kết nối client đã đăng nhập (gán `c->transfer` khi thành công).
  * @param[in]     args  JSON chứa `parent_id?`, `name`, `size`.
  * @param[out]    data  Nhận `{state:"READY"}` (caller giải phóng).
- * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, FORBIDDEN, NOT_FOUND, CONFLICT, BUSY hoặc IO_ERROR.
+ * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, FORBIDDEN, NOT_FOUND, CONFLICT, BUSY, IO_ERROR.
  */
 Result handle_upload_begin(Client *c, const cJSON *args, cJSON **data) {
-    if (!c->authenticated) return UNAUTHENTICATED;
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
 
-    /* 1. Đọc tham số. */
+    /* 1. Đọc tham số; nếu không gửi parent_id thì dùng thư mục đang đứng (cwd_id). */
     int64_t parent_id = 0;
     uint64_t size = 0;
-    const char *name = json_text(args, "name"); /* Đọc tên file cần tải lên từ JSON args. */
-    if (!optional_id(args, "parent_id", c->cwd_id, &parent_id) || /* Đọc thư mục đích (mặc định c->cwd_id). */
-        !resource_valid_name(name) ||                             /* Kiểm tên file hợp lệ (1..255B, không '/'). */
-        !read_size(args, &size)) {                                /* Đọc kích thước nguyên không âm (<= 2^53-1). */
+    const char *name = json_text(args, "name");
+    if (!optional_id(args, "parent_id", c->cwd_id, &parent_id) || !resource_valid_name(name) ||
+        !read_size(args, &size)) {
         return BAD_REQUEST;
     }
 
-    /* 2. Kiểm quyền tạo và giữ tên để hai người không upload trùng nhau. */
+    /* 2. Kiểm quyền tạo (w+x trên cha) và giữ tên để hai người không upload trùng nhau. */
     int slot = (int)(c - clients);
-    Result r = acl_can(c->user_id, parent_id, ACTION_CREATE); /* Kiểm quyền ghi (w+x) trên thư mục đích. */
-    if (r != RESULT_OK) return r;
-    r = resource_reserve_name(parent_id, name, slot); /* Kiểm trùng tên trong DB và giữ chỗ tên trong RAM. */
-    if (r != RESULT_OK) return r;
+    Result r = acl_can(c->user_id, parent_id, ACTION_CREATE);
+    if (r != RESULT_OK) {
+        return r;
+    }
+    r = resource_reserve_name(parent_id, name, slot);
+    if (r != RESULT_OK) {
+        return r;
+    }
 
-    /* 3. Tạo trạng thái; từ đây mọi lỗi chỉ cần gọi transfer_cleanup(). */
+    /* 3. Tạo trạng thái truyền; từ đây mọi lỗi chỉ cần gọi transfer_cleanup(). */
     struct Transfer *t = calloc(1, sizeof(*t));
     if (t == NULL) {
-        reservation_release(parent_id, name, slot); /* Nhả đặt chỗ tên khi thiếu RAM. */
+        reservation_release(parent_id, name, slot);
         return IO_ERROR;
     }
     c->transfer = t;
     t->is_upload = 1;
     t->size = size;
     t->parent_id = parent_id;
-    strcpy(t->name, name); /* resource_valid_name đã bảo đảm <= 255 byte. */
+    strcpy(t->name, name); /* resource_valid_name đã bảo đảm độ dài <= 255 byte. */
 
-    /* 4. Chuẩn bị tính SHA-256 dần theo từng khúc, và mở file tạm để ghi. */
+    /* 4. Khởi tạo ngữ cảnh băm SHA-256 cuốn chiếu và mở tệp tạm trong storage/tmp/. */
     t->hash = EVP_MD_CTX_new();
     if (t->hash == NULL || EVP_DigestInit_ex(t->hash, EVP_sha256(), NULL) != 1 ||
-        storage_make_temp(t->temp_path, sizeof(t->temp_path), &t->file) != RESULT_OK) { /* Tạo file tạm trong storage/tmp/. */
-        transfer_cleanup(c); /* Dọn sạch tài nguyên đã tạo khi khởi tạo thất bại. */
+        storage_make_temp(t->temp_path, sizeof(t->temp_path), &t->file) != RESULT_OK) {
+        transfer_cleanup(c);
         return IO_ERROR;
     }
 
-    /* 5. READY: client được phép gửi FILE_DATA. */
+    /* 5. Báo READY để client bắt đầu bơm các frame FILE_DATA. */
     *data = cJSON_CreateObject();
     cJSON_AddStringToObject(*data, "state", "READY");
     return RESULT_OK;
@@ -155,9 +175,18 @@ Result handle_upload_begin(Client *c, const cJSON *args, cJSON **data) {
  * @return RESULT_OK nếu ghi xong; INTEGRITY_ERROR nếu vượt `t->size`; IO_ERROR nếu ghi/băm lỗi.
  */
 static Result save_chunk(struct Transfer *t, const Frame *f) {
-    if (t->done + f->len > t->size) return INTEGRITY_ERROR;
-    if (fwrite(f->payload, 1, f->len, t->file) != f->len) return IO_ERROR;
-    if (EVP_DigestUpdate(t->hash, f->payload, f->len) != 1) return IO_ERROR;
+    /* 1. Chặn ngay nếu client gửi vượt số byte đã khai báo ở UPLOAD_BEGIN (tránh làm đầy đĩa). */
+    if (t->done + f->len > t->size) {
+        return INTEGRITY_ERROR;
+    }
+    /* 2. Ghi thẳng khúc 64 KiB xuống tệp tạm trên đĩa để không giữ dữ liệu file trong RAM. */
+    if (fwrite(f->payload, 1, f->len, t->file) != f->len) {
+        return IO_ERROR;
+    }
+    /* 3. Cộng dồn SHA-256 ngay trên khúc vừa nhận để lúc xong không phải đọc lại file 30 GB. */
+    if (EVP_DigestUpdate(t->hash, f->payload, f->len) != 1) {
+        return IO_ERROR;
+    }
     t->done += f->len;
     return RESULT_OK;
 }
@@ -172,8 +201,12 @@ static Result save_chunk(struct Transfer *t, const Frame *f) {
 static Result finish_hash(struct Transfer *t, char hex[65]) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
-    if (EVP_DigestFinal_ex(t->hash, digest, &len) != 1) return IO_ERROR;
-    for (unsigned int i = 0; i < len; ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    if (EVP_DigestFinal_ex(t->hash, digest, &len) != 1) {
+        return IO_ERROR;
+    }
+    for (unsigned int i = 0; i < len; ++i) {
+        snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    }
     return RESULT_OK;
 }
 
@@ -187,50 +220,56 @@ static Result finish_hash(struct Transfer *t, char hex[65]) {
  */
 static Result finish_upload(Client *c, const Frame *f, int64_t *id) {
     struct Transfer *t = c->transfer;
-    if (t->result != RESULT_OK) return t->result;
+    if (t->result != RESULT_OK) {
+        return t->result;
+    }
 
-    /* 1. So kích thước và hash client gửi với dữ liệu server thật sự nhận được. */
+    /* 1. Đối chiếu cả tổng số byte và mã SHA-256 client gửi với dữ liệu server thực nhận. */
     cJSON *end = cJSON_ParseWithLength((const char *)f->payload, f->len);
     uint64_t size = 0;
     char hex[65] = "";
-    const char *sha256 = json_text(end, "sha256"); /* Lấy chuỗi SHA-256 client gửi trong FILE_END. */
+    const char *sha256 = json_text(end, "sha256");
     Result r = BAD_REQUEST;
-    if (read_size(end, &size) && sha256 != NULL) { /* Kiểm size hợp lệ trong FILE_END. */
-        r = finish_hash(t, hex); /* Kết xuất mã băm SHA-256 64 hex server đã tự tính. */
+    if (read_size(end, &size) && sha256 != NULL) {
+        r = finish_hash(t, hex);
     }
     if (r == RESULT_OK && (size != t->size || t->done != t->size || strcmp(hex, sha256) != 0)) {
         r = INTEGRITY_ERROR;
     }
     cJSON_Delete(end);
-    if (r != RESULT_OK) return r;
+    if (r != RESULT_OK) {
+        return r;
+    }
 
-    /* 2. Đóng file tạm, chuyển sang storage/blobs. */
+    /* 2. Đóng tệp tạm rồi đổi tên nguyên tử sang storage/blobs/<key>.bin. */
     char key[65];
     int closed = fclose(t->file);
     t->file = NULL;
-    if (closed != 0 || storage_new_key(key) != RESULT_OK ||     /* Sinh khóa lưu trữ ngẫu nhiên 64 hex. */
-        storage_commit_temp(t->temp_path, key) != RESULT_OK)    /* Đổi tên file tạm sang storage/blobs/<key>.bin. */
+    if (closed != 0 || storage_new_key(key) != RESULT_OK ||
+        storage_commit_temp(t->temp_path, key) != RESULT_OK) {
         return IO_ERROR;
+    }
     t->temp_path[0] = '\0';
 
-    /* 3. Thêm file vào DB; từ lúc này file mới hiện trong LIST. Lỗi thì xóa file vừa chuyển. */
+    /* 3. Ghi metadata vào bảng resources; từ lúc này file mới hiện trong LIST.
+     *    Nếu ghi SQLite lỗi thì xóa blob vừa chuyển để không để lại file mồ côi trên đĩa. */
     r = IO_ERROR;
-    sqlite3_stmt *stmt = db_prepare("INSERT INTO resources(owner_id, parent_id, name, kind, size, " /* Ghi metadata file mới. */
+    sqlite3_stmt *stmt = db_prepare("INSERT INTO resources(owner_id, parent_id, name, kind, size, "
                                     "storage_key, sha256) VALUES(?, ?, ?, 'FILE', ?, ?, ?)");
     if (stmt != NULL) {
-        sqlite3_bind_int64(stmt, 1, c->user_id);                 /* Gán chủ file vào `?` thứ 1 (owner_id). */
-        sqlite3_bind_int64(stmt, 2, t->parent_id);               /* Gán thư mục chứa vào `?` thứ 2 (parent_id). */
-        sqlite3_bind_text(stmt, 3, t->name, -1, SQLITE_TRANSIENT); /* Gán tên file vào `?` thứ 3 (name). */
-        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)t->size);     /* Gán kích thước byte vào `?` thứ 4 (size). */
-        sqlite3_bind_text(stmt, 5, key, -1, SQLITE_TRANSIENT);   /* Gán khóa blob vật lý vào `?` thứ 5 (storage_key). */
-        sqlite3_bind_text(stmt, 6, hex, -1, SQLITE_TRANSIENT);   /* Gán mã SHA-256 vào `?` thứ 6 (sha256). */
-        r = db_finish_write(stmt); /* Thực thi INSERT và tự finalize statement. */
+        sqlite3_bind_int64(stmt, 1, c->user_id);
+        sqlite3_bind_int64(stmt, 2, t->parent_id);
+        sqlite3_bind_text(stmt, 3, t->name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)t->size);
+        sqlite3_bind_text(stmt, 5, key, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 6, hex, -1, SQLITE_TRANSIENT);
+        r = db_finish_write(stmt);
     }
     if (r != RESULT_OK) {
-        storage_remove_blob(key); /* Xóa blob vừa chuyển nếu ghi SQLite thất bại. */
+        storage_remove_blob(key);
         return r;
     }
-    *id = sqlite3_last_insert_rowid(db_handle()); /* Lấy ID tự tăng vừa tạo của file mới. */
+    *id = sqlite3_last_insert_rowid(db_handle());
     return RESULT_OK;
 }
 
@@ -247,22 +286,24 @@ static Result finish_upload(Client *c, const Frame *f, int64_t *id) {
 int transfer_on_frame(Client *c, const Frame *f) {
     struct Transfer *t = c->transfer;
     if (t == NULL || !t->is_upload) {
-        return command_respond(c, INVALID_STATE, NULL); /* Chưa UPLOAD_BEGIN hoặc đang download -> trả lỗi INVALID_STATE. */
+        return command_respond(c, INVALID_STATE, NULL);
     }
     if (f->type == FILE_DATA) {
-        /* Chưa bị lỗi ở các khúc trước thì mới ghi tiếp; lỗi rồi thì giữ mã lỗi và bỏ qua khúc sau. */
+        /* Chỉ ghi tiếp khi chưa có lỗi; nếu đã lỗi thì nuốt nốt các khúc sau chờ FILE_END. */
         if (t->result == RESULT_OK) {
-            t->result = save_chunk(t, f); /* Kiểm không vượt t->size, ghi khúc vào file tạm và cộng vào SHA-256. */
+            t->result = save_chunk(t, f);
         }
-        return 0; /* Không trả RESPONSE từng khúc; đợi tới FILE_END mới trả một lần. */
+        return 0;
     }
 
-    /* FILE_END: kiểm tra, lưu, dọn dẹp rồi trả lời một lần duy nhất. */
+    /* FILE_END: đối chiếu toàn vẹn, lưu DB, dọn trạng thái rồi trả đúng một RESPONSE cuối. */
     int64_t id = 0;
-    Result r = finish_upload(c, f, &id);         /* So size + SHA-256; khớp thì rename file tạm sang storage/blobs/ và INSERT vào SQLite (lấy `id`). */
-    transfer_cleanup(c);                         /* Đóng/xóa file tạm (nếu lỗi), giải phóng SHA-256, nhả giữ tên, free `c->transfer`. */
-    return command_finish(c, "UPLOAD", r, id);   /* Ghi 1 dòng audit_logs ("UPLOAD") rồi xếp 1 frame RESPONSE cuối (OK + {id} hoặc mã lỗi). */
+    Result r = finish_upload(c, f, &id);
+    transfer_cleanup(c);
+    return command_finish(c, "UPLOAD", r, id);
 }
+
+/* ==================== 3. Tải file xuống (Download) và hủy ==================== */
 
 /**
  * @brief Xử lý `DOWNLOAD_BEGIN {id}`: kiểm quyền đọc, giữ khóa `LOCK_READ` và mở blob.
@@ -273,37 +314,51 @@ int transfer_on_frame(Client *c, const Frame *f) {
  * @return RESULT_OK, UNAUTHENTICATED, BAD_REQUEST, NOT_FOUND, FORBIDDEN, BUSY hoặc IO_ERROR.
  */
 Result handle_download_begin(Client *c, const cJSON *args, cJSON **data) {
-    if (!c->authenticated) return UNAUTHENTICATED;
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
 
-    /* 1. Phải là file và có quyền đọc. */
+    /* 1. Kiểm tra mục tồn tại, đúng là FILE và người gọi có quyền đọc. */
     int64_t id = 0;
-    if (!json_id(args, "id", &id)) return BAD_REQUEST; /* Đọc ID file cần tải về. */
+    if (!json_id(args, "id", &id)) {
+        return BAD_REQUEST;
+    }
     Resource item;
-    Result r = resource_get(id, &item); /* Đọc metadata (size, storage_key, sha256) từ DB. */
-    if (r != RESULT_OK) return r;
-    if (item.kind != RESOURCE_FILE) return BAD_REQUEST;
-    r = acl_can(c->user_id, id, ACTION_READ); /* Kiểm quyền đọc trên file và quyền x các thư mục cha. */
-    if (r != RESULT_OK) return r;
+    Result r = resource_get(id, &item);
+    if (r != RESULT_OK) {
+        return r;
+    }
+    if (item.kind != RESOURCE_FILE) {
+        return BAD_REQUEST;
+    }
+    r = acl_can(c->user_id, id, ACTION_READ);
+    if (r != RESULT_OK) {
+        return r;
+    }
 
-    /* 2. Khóa đọc: trong lúc tải, lệnh xóa/đổi tên/di chuyển file này nhận BUSY. */
-    r = lock_acquire(id, LOCK_READ, (int)(c - clients)); /* Giữ khóa đọc (nhiều người vẫn tải song song được). */
-    if (r != RESULT_OK) return r;
+    /* 2. Giữ khóa đọc LOCK_READ: nhiều client vẫn tải chung được, nhưng xóa/đổi tên/di chuyển
+     *    sẽ bị chặn bằng mã lỗi BUSY cho tới khi tải xong. */
+    int slot = (int)(c - clients);
+    r = lock_acquire(id, LOCK_READ, slot);
+    if (r != RESULT_OK) {
+        return r;
+    }
     struct Transfer *t = calloc(1, sizeof(*t));
     if (t == NULL) {
-        lock_release(id, (int)(c - clients)); /* Nhả khóa đọc khi thiếu RAM. */
+        lock_release(id, slot);
         return IO_ERROR;
     }
     c->transfer = t;
     t->resource_id = id;
     t->size = item.size;
     strcpy(t->sha256, item.sha256);
-    r = storage_open_blob(item.storage_key, &t->file); /* Mở file blob vật lý trên đĩa ở chế độ "rb". */
+    r = storage_open_blob(item.storage_key, &t->file);
     if (r != RESULT_OK) {
-        transfer_cleanup(c); /* Nhả khóa đọc và free c->transfer nếu không mở được blob. */
+        transfer_cleanup(c);
         return IO_ERROR;
     }
 
-    /* 3. Báo tên, kích thước, SHA-256. Dữ liệu do transfer_on_writable() gửi ở các lượt sau. */
+    /* 3. Báo tên, kích thước và SHA-256; các khúc FILE_DATA sẽ do vòng select() bơm dần. */
     *data = cJSON_CreateObject();
     cJSON_AddStringToObject(*data, "state", "READY");
     cJSON_AddStringToObject(*data, "name", item.name);
@@ -323,7 +378,7 @@ int transfer_wants_writable(const Client *c) {
 }
 
 /**
- * @brief Xếp frame `FILE_END {size, sha256}`, dọn trạng thái download, nhả khóa đọc và ghi audit OK.
+ * @brief Xếp frame `FILE_END {size, sha256}`, dọn trạng thái download, nhả khóa và ghi audit OK.
  *
  * @param[in,out] c  Kết nối client đã gửi hết các khúc dữ liệu download.
  * @return 0 nếu xếp `FILE_END` thành công; -1 nếu hàng đợi gửi thiếu chỗ.
@@ -333,10 +388,12 @@ static int finish_download(Client *c) {
     char json[160];
     int len = snprintf(json, sizeof(json), "{\"size\":%llu,\"sha256\":\"%s\"}",
                        (unsigned long long)t->size, t->sha256);
-    if (frame_enqueue(c, FILE_END, json, (uint32_t)len) < 0) return -1; /* Xếp frame FILE_END chốt tải về vào send_buf. */
+    if (frame_enqueue(c, FILE_END, json, (uint32_t)len) < 0) {
+        return -1;
+    }
     int64_t id = t->resource_id;
-    transfer_cleanup(c); /* Đóng file blob, nhả khóa LOCK_READ và free c->transfer. */
-    audit_log(c->user_id, "DOWNLOAD", id, RESULT_OK, NULL); /* Ghi 1 dòng nhật ký DOWNLOAD thành công. */
+    transfer_cleanup(c);
+    audit_log(c->user_id, "DOWNLOAD", id, RESULT_OK, NULL);
     return 0;
 }
 
@@ -348,9 +405,11 @@ static int finish_download(Client *c) {
  */
 int transfer_on_writable(Client *c) {
     struct Transfer *t = c->transfer;
-    if (t->done == t->size) return finish_download(c); /* Đã đọc hết file -> gửi FILE_END, nhả khóa và ghi audit. */
+    if (t->done == t->size) {
+        return finish_download(c);
+    }
 
-    /* Đọc một khúc 64 KiB, khúc cuối có thể ngắn hơn. */
+    /* Đọc đúng một khúc tối đa 64 KiB mỗi vòng select() để nhường CPU cho các kết nối khác. */
     uint8_t chunk[DATA_MAX];
     uint64_t left = t->size - t->done;
     size_t want = DATA_MAX;
@@ -358,24 +417,28 @@ int transfer_on_writable(Client *c) {
         want = (size_t)left;
     }
     if (fread(chunk, 1, want, t->file) != want) {
-        /* File trên đĩa hỏng hoặc ngắn hơn trong DB: gửi RESPONSE lỗi thay cho FILE_END. */
+        /* File trên đĩa hỏng hoặc ngắn hơn metadata: gửi RESPONSE lỗi thay cho FILE_END. */
         int64_t id = t->resource_id;
-        transfer_cleanup(c); /* Đóng file, nhả khóa đọc và free c->transfer. */
-        return command_finish(c, "DOWNLOAD", IO_ERROR, id); /* Ghi audit lỗi và xếp RESPONSE báo IO_ERROR. */
+        transfer_cleanup(c);
+        return command_finish(c, "DOWNLOAD", IO_ERROR, id);
     }
     t->done += want;
-    return frame_enqueue(c, FILE_DATA, chunk, (uint32_t)want); /* Xếp khúc 64 KiB (5B header + data) vào send_buf. */
+    return frame_enqueue(c, FILE_DATA, chunk, (uint32_t)want);
 }
 
 /**
  * @brief Xử lý `CANCEL {}`: hủy lượt truyền đang chạy, ghi audit lỗi và giữ kết nối mở.
  *
- * @param[in,out] c     Kết nối client đang có `c->transfer != NULL`.
- * @return RESULT_OK khi hủy xong; UNAUTHENTICATED nếu chưa đăng nhập; INVALID_STATE nếu không có transfer.
+ * @param[in,out] c  Kết nối client đang có `c->transfer != NULL`.
+ * @return RESULT_OK khi hủy xong; UNAUTHENTICATED nếu chưa đăng nhập; INVALID_STATE nếu không có.
  */
 Result handle_cancel(Client *c) {
-    if (!c->authenticated) return UNAUTHENTICATED;
-    if (c->transfer == NULL) return INVALID_STATE;
-    transfer_abort(c); /* Ghi audit IO_ERROR rồi dọn tệp tạm / nhả khóa / free c->transfer. */
+    if (!c->authenticated) {
+        return UNAUTHENTICATED;
+    }
+    if (c->transfer == NULL) {
+        return INVALID_STATE;
+    }
+    transfer_abort(c);
     return RESULT_OK;
 }
