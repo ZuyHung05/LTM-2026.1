@@ -9,6 +9,7 @@
 #include "../permissions/acl.h"
 #include "../protocol/command.h"
 #include "resource.h"
+#include <stdio.h>
 #include <string.h>
 
 #define PATH_SIZE 1024
@@ -27,22 +28,18 @@ static Result logical_path(const Resource *item, int64_t user_id, char out[PATH_
     out[0] = '\0';
     Resource current = *item;
     while (current.parent_id > 0) { /* Thư mục root không hiện trong đường dẫn. */
-        size_t name_len = strlen(current.name);
-        size_t old_len = strlen(out);
+        char tmp[PATH_SIZE];
 
-        /* 1. Không đủ chỗ: giữ phần cuối, thay mọi thứ phía trên bằng "/...". */
-        if (name_len + old_len + 2 > PATH_SIZE - 4) {
-            memmove(out + 4, out, old_len + 1);
-            memcpy(out, "/...", 4);
+        /* 1. Ghép "/ten" vào đầu đường dẫn; vượt 1024 byte thì rút gọn phần đầu thành "/...". */
+        int written = snprintf(tmp, sizeof(tmp), "/%s%s", current.name, out);
+        if (written < 0 || (size_t)written >= sizeof(tmp) - 4) {
+            snprintf(tmp, sizeof(tmp), "/...%s", out);
+            strcpy(out, tmp);
             return RESULT_OK;
         }
+        strcpy(out, tmp);
 
-        /* 2. Đẩy chuỗi cũ sang phải rồi chèn "/ten" vào đầu. +1 để mang theo ký tự '\0'. */
-        memmove(out + name_len + 1, out, old_len + 1);
-        out[0] = '/';
-        memcpy(out + 1, current.name, name_len);
-
-        /* 3. Đây là mục người khác chia sẻ: không đi lên nữa. */
+        /* 2. Đây là mục người khác chia sẻ: không đi lên nữa. */
         if (current.owner_id != user_id && current.visibility != PRIVATE) {
             return RESULT_OK;
         }

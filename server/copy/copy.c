@@ -262,7 +262,14 @@ Result copy_step(Client *c, int *done, int64_t *created_id) {
     *done = 0;
     *created_id = 0;
 
-    /* 1. Đã copy hết các file: ghi cả cây vào DB. */
+    /*
+     * 1. Đã copy hết các file trên đĩa: gọi publish_tree() ghi cả cây vào SQLite trong 1 transaction:
+     *    - BEGIN transaction (lỗi giữa chừng thì ROLLBACK sạch, không để cây copy dở).
+     *    - Duyệt cha -> con theo thứ tự snapshot: gốc gắn vào dest_id, con gắn vào new_ids[cha].
+     *    - INSERT từng nút (owner = người copy, visibility mặc định PRIVATE; DIR thì size=0/key=NULL,
+     *      FILE thì gắn storage_key blob mới vừa copy + giữ sha256 gốc), lưu ID mới vào new_ids[i].
+     *    - COMMIT, bật job->committed = 1 (để cleanup không xóa blob nữa) và trả new_ids[0].
+     */
     if (job->index == job->tree->count) {
         Result r = publish_tree(c, created_id); /* Ghi toàn bộ metadata cây mới vào SQLite trong 1 transaction. */
         if (r == RESULT_OK) *done = 1;

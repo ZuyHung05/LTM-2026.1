@@ -446,12 +446,9 @@ Result handle_list(Client *c, const cJSON *args, cJSON **data) {
  *         BUSY nếu thư mục cha đang bị khóa; NOT_FOUND hoặc IO_ERROR.
  */
 Result resource_reserve_name(int64_t parent_id, const char *name, int client_id) {
-    /* 1. Tên đúng luật và cha là thư mục. */
-    if (!resource_valid_name(name)) { /* Kiểm dài 1..255B, khác "."/"..", không chứa '/','\'. */
-        return BAD_REQUEST;
-    }
+    /* 1. Kiểm thư mục cha có tồn tại và đúng là thư mục (DIR) không. */
     Resource parent;
-    Result r = resource_get(parent_id, &parent); /* Đọc metadata thư mục cha. */
+    Result r = resource_get(parent_id, &parent); /* Truy vấn SQLite lấy metadata của parent_id (trả NOT_FOUND nếu không có). */
     if (r != RESULT_OK) {
         return r;
     }
@@ -459,17 +456,17 @@ Result resource_reserve_name(int64_t parent_id, const char *name, int client_id)
         return BAD_REQUEST;
     }
 
-    /* 2. Tên chưa có trong DB. */
-    sqlite3_stmt *stmt = db_prepare(
-        "SELECT 1 FROM resources WHERE parent_id = ? AND name = ?"); /* Kiểm trùng tên trong DB. */
+    /* 2. Kiểm tên này chưa tồn tại trong thư mục cha trên SQLite. */
+    sqlite3_stmt *stmt = db_prepare( /* Biên dịch câu SELECT kiểm xem đã có mục trùng (parent_id, name) chưa. */
+        "SELECT 1 FROM resources WHERE parent_id = ? AND name = ?");
     if (stmt == NULL) {
         return IO_ERROR;
     }
     sqlite3_bind_int64(stmt, 1, parent_id); /* Gán ID thư mục cha vào `?` thứ 1. */
     sqlite3_bind_text(stmt, 2, name, -1,
                       SQLITE_TRANSIENT); /* Gán tên cần kiểm trùng vào `?` thứ 2. */
-    int step = sqlite3_step(stmt);       /* Chạy SELECT xem đã có mục cùng tên chưa. */
-    sqlite3_finalize(stmt);              /* Hủy statement ngay sau khi kiểm tra. */
+    int step = sqlite3_step(stmt);       /* Chạy SELECT: SQLITE_ROW = đã trùng tên, SQLITE_DONE = chưa có. */
+    sqlite3_finalize(stmt);              /* Giải phóng statement ngay sau khi kiểm tra. */
     if (step == SQLITE_ROW) {
         return CONFLICT;
     }
@@ -477,10 +474,10 @@ Result resource_reserve_name(int64_t parent_id, const char *name, int client_id)
         return IO_ERROR;
     }
 
-    /* 3. Tên chưa bị client khác giữ chỗ. */
+    /* 3. Ghi phiếu giữ chỗ trong RAM (bảng reserves[64]) để tránh 2 client cùng tạo trùng tên. */
     return reservation_acquire(
         parent_id, name,
-        client_id); /* Đặt chỗ (parent_id, name) trong RAM (BUSY nếu cây cha khóa). */
+        client_id); /* Kiểm cha không nằm trong locks[] (BUSY), tên chưa ai đặt trong reserves[] (CONFLICT), rồi ghi vào 1 ô trống. */
 }
 
 /**
